@@ -1,0 +1,1297 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Valentin K Kuznetsov (https://github.com/valkuzn)
+# All rights reserved.
+"""
+transcribe.py — batch audio transcription with a resumable index and
+crash-resistant interval-split recovery.
+
+See DESIGN.md for the full design.  Summary:
+  * Pluggable backend (openai-whisper | faster-whisper | whisper.cpp | custom).
+    New backends can be registered with register_backend() without editing this
+    file.  The tool also detects backends already installed on the system PATH,
+    so no duplicate install is done.
+  * Takes an INPUT_DIR (audio files) and OUTPUT_DIR (transcripts + index).
+  * Mirrors INPUT_DIR's tree under OUTPUT_DIR, writing txt/srt/vtt/json/tsv.
+  * Maintains OUTPUT_DIR/index.json (+ human index.md / index.csv).
+  * Resumable: re-running only processes new / changed / failed files.
+  * Reports overall + per-file progress on a timer.
+  * On failure (nonzero exit, OOM/signal, stall, empty output) it retries by
+    slicing into TIME WINDOWS passed as backend parameters (audio never cut),
+    runs each window in its own process, adaptively halves failing windows, then
+    merges the windows back into one transcript.
+
+Orchestrator deps: Python 3.8+ stdlib only + ffmpeg/ffprobe on PATH.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import venv
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Deque, Dict, List, Optional, Tuple
+
+# --------------------------------------------------------------------------- #
+# Constants & small helpers
+# --------------------------------------------------------------------------- #
+
+DEFAULT_HOME = Path(
+    os.environ.get(
+        "AUDIO_TRANSCRIBE_HOME",
+        str(Path.home() / ".cache" / "audio-transcribe"),
+    )
+)
+
+DEFAULT_EXTS = [
+    "mp3", "wav", "m4a", "flac", "ogg", "opus", "aac", "wma",
+    "mp4", "mkv", "mov", "webm",
+]
+ALL_FORMATS = ["txt", "srt", "vtt", "json", "tsv"]
+DEFAULT_FORMATS = ["txt", "srt", "json"]
+
+WHISPERCPP_REPO = "https://github.com/ggerganov/whisper.cpp"
+
+# `[hh:mm:ss.mmm --> hh:mm:ss.mmm]` lines emitted by whisper-family backends.
+_TS_RE = re.compile(r"-->\s*((?:\d{1,2}:){1,2}\d{2}[.,]\d+)\s*\]")
+# whisper.cpp `--print-progress`: `progress = 42%`
+_PCT_RE = re.compile(r"progress\s*=\s*(\d+)\s*%")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def human_dur(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return "??:??"
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def parse_ts(token: str) -> float:
+    token = token.replace(",", ".")
+    parts = [float(p) for p in token.split(":")]
+    if len(parts) == 3:
+        h, m, s = parts
+    elif len(parts) == 2:
+        h, (m, s) = 0.0, parts
+    else:
+        return parts[0]
+    return h * 3600 + m * 60 + s
+
+
+def parse_progress_line(line: str, duration: Optional[float]) -> Optional[float]:
+    """Return absolute audio-second position implied by a backend log line, or None."""
+    m = _TS_RE.search(line)
+    if m:
+        return parse_ts(m.group(1))
+    m = _PCT_RE.search(line)
+    if m and duration:
+        return duration * int(m.group(1)) / 100.0
+    return None
+
+
+def sha256_file(path: Path, limit_bytes: int = 0) -> str:
+    h = hashlib.sha256()
+    read = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+            read += len(chunk)
+            if limit_bytes and read >= limit_bytes:
+                break
+    return h.hexdigest()
+
+
+def log(msg: str, level: str = "info", cfg_level: str = "info") -> None:
+    order = {"quiet": 0, "info": 1, "debug": 2}
+    if order.get(level, 1) <= order.get(cfg_level, 1):
+        prefix = {"debug": "[debug] "}.get(level, "")
+        print(f"{prefix}{msg}", flush=True)
+
+
+# --------------------------------------------------------------------------- #
+# Config
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class Config:
+    input_dir: Path
+    output_dir: Path
+    backend: str = "openai"
+    model: str = "base"
+    language: str = "auto"
+    formats: List[str] = field(default_factory=lambda: list(DEFAULT_FORMATS))
+    device: str = "auto"
+    recursive: bool = True
+    extensions: List[str] = field(default_factory=lambda: list(DEFAULT_EXTS))
+    retry_failed: bool = False
+    reprocess_changed: bool = True
+    interval: float = 600.0
+    min_interval: float = 60.0
+    timeout: float = 1800.0
+    max_attempts: int = 1
+    progress_interval: float = 5.0
+    jobs: int = 1
+    dry_run: bool = False
+    yes: bool = False
+    auto_install_system: bool = False
+    log_level: str = "info"
+    home: Path = DEFAULT_HOME
+
+    def public_dict(self) -> dict:
+        return {
+            "backend": self.backend,
+            "model": self.model,
+            "language": self.language,
+            "formats": self.formats,
+            "device": self.device,
+            "interval": self.interval,
+            "min_interval": self.min_interval,
+            "timeout": self.timeout,
+        }
+
+
+# --------------------------------------------------------------------------- #
+# Environment: managed venv + ffmpeg detection
+# --------------------------------------------------------------------------- #
+
+class Environment:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.home = cfg.home
+        self.venv_dir = self.home / "venv"
+
+    @property
+    def venv_python(self) -> Path:
+        return self.venv_dir / "bin" / "python"
+
+    @property
+    def venv_bin(self) -> Path:
+        return self.venv_dir / "bin"
+
+    def ensure_venv(self) -> None:
+        if self.venv_python.exists():
+            return
+        self.home.mkdir(parents=True, exist_ok=True)
+        log(f"Creating managed virtualenv at {self.venv_dir} ...", cfg_level=self.cfg.log_level)
+        venv.EnvBuilder(with_pip=True, clear=False).create(self.venv_dir)
+        self._run([str(self.venv_python), "-m", "pip", "install", "--upgrade", "pip", "wheel"])
+
+    def pip_install(self, *pkgs: str) -> None:
+        self.ensure_venv()
+        log(f"Installing into venv: {' '.join(pkgs)} ...", cfg_level=self.cfg.log_level)
+        self._run([str(self.venv_python), "-m", "pip", "install", "--upgrade", *pkgs])
+
+    def _run(self, cmd: List[str]) -> None:
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}")
+
+    def find_ffmpeg(self) -> Tuple[Optional[str], Optional[str]]:
+        return shutil.which("ffmpeg"), shutil.which("ffprobe")
+
+    def ensure_ffmpeg(self) -> None:
+        ffmpeg, ffprobe = self.find_ffmpeg()
+        if ffmpeg and ffprobe:
+            return
+        hint = self._system_install_hint("ffmpeg")
+        if self.cfg.auto_install_system and hint:
+            log(f"ffmpeg/ffprobe missing — installing via: {' '.join(hint)}", cfg_level=self.cfg.log_level)
+            self._run(hint)
+            return
+        raise RuntimeError(
+            "ffmpeg/ffprobe not found on PATH.\n"
+            f"  Install with: {' '.join(hint) if hint else 'your package manager'}\n"
+            "  Or re-run with --auto-install-system."
+        )
+
+    def _system_install_hint(self, pkg: str) -> Optional[List[str]]:
+        if shutil.which("brew"):
+            return ["brew", "install", pkg]
+        if shutil.which("apt-get"):
+            return ["sudo", "apt-get", "install", "-y", pkg]
+        if shutil.which("dnf"):
+            return ["sudo", "dnf", "install", "-y", pkg]
+        if shutil.which("pacman"):
+            return ["sudo", "pacman", "-S", "--noconfirm", pkg]
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# Process runner with stall watchdog
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class RunResult:
+    returncode: int
+    timed_out: bool
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0 and not self.timed_out
+
+
+def run_process(
+    cmd: List[str],
+    log_path: Path,
+    duration: Optional[float],
+    on_progress: Optional[Callable[[float], None]],
+    timeout: float,
+    stop_event: threading.Event,
+) -> RunResult:
+    """Run a backend command, stream output to a log, parse progress lines.
+
+    Kills the process if no output appears within `timeout` seconds (stall
+    detection) or if `stop_event` is set (Ctrl-C)."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    last_activity = [time.time()]
+    timed_out = [False]
+
+    with log_path.open("w", encoding="utf-8", errors="replace") as logf:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            errors="replace",
+        )
+
+        def reader():
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                logf.write(line)
+                logf.flush()
+                last_activity[0] = time.time()
+                pos = parse_progress_line(line, duration)
+                if pos is not None and on_progress:
+                    on_progress(pos)
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+
+        while True:
+            if proc.poll() is not None:
+                break
+            if stop_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                break
+            if timeout and (time.time() - last_activity[0]) > timeout:
+                timed_out[0] = True
+                proc.kill()
+                break
+            time.sleep(0.5)
+
+        proc.wait()
+        t.join(timeout=2)
+
+    return RunResult(returncode=proc.returncode, timed_out=timed_out[0])
+
+
+# --------------------------------------------------------------------------- #
+# Backend plugin system
+# --------------------------------------------------------------------------- #
+#
+# Three concrete backends ship in the box.  Additional backends can be
+# registered at runtime (before App.run() is called) with register_backend().
+#
+# Minimal example:
+#
+#   class MyBackend(Backend):
+#       key = "mybrand"
+#       cli_name = "mybrand-stt"
+#       pip_packages = ["mybrand-stt"]
+#
+#       def build_cmd(self, input_path, tmp_out, stem, cfg, window):
+#           cmd = [str(self.cli_path()), str(input_path), "--out", str(tmp_out)]
+#           if window:
+#               cmd += ["--start", str(window[0]), "--end", str(window[1])]
+#           return cmd
+#
+#   register_backend(MyBackend)
+#
+# --------------------------------------------------------------------------- #
+
+_BACKEND_REGISTRY: Dict[str, type] = {}
+
+
+def register_backend(cls: type) -> type:
+    """Register a Backend subclass so --backend <cls.key> will use it."""
+    _BACKEND_REGISTRY[cls.key] = cls
+    return cls
+
+
+def ext_for(fmt: str) -> str:
+    return "." + fmt
+
+
+class Backend:
+    """Abstract base for transcription backends.
+
+    Subclass and implement build_cmd() at minimum.  Override the rest to
+    customise install behaviour, input preparation, and output discovery.
+    """
+    key: str = "base"          # unique slug used in --backend / index.json
+    pip_packages: List[str] = []
+    cli_name: str = ""
+
+    def __init__(self, env: Environment):
+        self.env = env
+
+    # --- availability --------------------------------------------------- #
+
+    def cli_path(self) -> Optional[Path]:
+        """Return the path to the backend CLI, or None if not found.
+
+        Checks the system PATH first (so system/pipx/brew installs are
+        honoured without a redundant pip install), then falls back to the
+        managed venv.
+        """
+        # 1. System PATH (pipx, brew, apt, manual install, …)
+        system = shutil.which(self.cli_name)
+        if system:
+            return Path(system)
+        # 2. Managed venv
+        p = self.env.venv_bin / self.cli_name
+        return p if p.exists() else None
+
+    def is_installed(self) -> bool:
+        return self.cli_path() is not None
+
+    def install(self) -> None:
+        """Install this backend into the managed venv."""
+        if not self.pip_packages:
+            raise RuntimeError(
+                f"Backend '{self.key}' provides no pip_packages; "
+                "override install() to handle setup."
+            )
+        self.env.pip_install(*self.pip_packages)
+
+    # --- per-file work -------------------------------------------------- #
+
+    def prepare_input(self, src: Path, tmp_dir: Path) -> Path:
+        """Pre-process the source file if needed (e.g. format conversion).
+        Default: return src unchanged."""
+        return src
+
+    def build_cmd(
+        self,
+        input_path: Path,
+        tmp_out: Path,
+        stem: str,
+        cfg: Config,
+        window: Optional[Tuple[float, float]],
+    ) -> List[str]:
+        """Return the argv list to run for one transcription pass.
+
+        window: (start_s, end_s) for interval-split recovery, or None for a
+                whole-file pass.  Must write output files under tmp_out.
+        """
+        raise NotImplementedError
+
+    def produced_path(self, tmp_out: Path, stem: str, fmt: str) -> Path:
+        """Where build_cmd writes the output for a given format."""
+        return tmp_out / f"{stem}{ext_for(fmt)}"
+
+
+# --------------------------------------------------------------------------- #
+# Built-in backends
+# --------------------------------------------------------------------------- #
+
+class _PipWhisperBackend(Backend):
+    """Shared behaviour for openai-whisper and whisper-ctranslate2 (drop-in CLI)."""
+
+    def build_cmd(self, input_path, tmp_out, stem, cfg, window):
+        cmd = [
+            str(self.cli_path()),
+            str(input_path),
+            "--model", cfg.model,
+            "--output_dir", str(tmp_out),
+            "--output_format", "all",
+            "--verbose", "True",
+        ]
+        if cfg.language and cfg.language != "auto":
+            cmd += ["--language", cfg.language]
+        if cfg.device and cfg.device != "auto":
+            cmd += ["--device", cfg.device]
+        if window is not None:
+            cmd += ["--clip_timestamps", f"{window[0]:.3f},{window[1]:.3f}"]
+        return cmd
+
+
+@register_backend
+class OpenAIWhisperBackend(_PipWhisperBackend):
+    key = "openai"
+    pip_packages = ["openai-whisper"]
+    cli_name = "whisper"
+
+
+@register_backend
+class FasterWhisperBackend(_PipWhisperBackend):
+    key = "faster"
+    pip_packages = ["faster-whisper", "whisper-ctranslate2"]
+    cli_name = "whisper-ctranslate2"
+
+
+@register_backend
+class WhisperCppBackend(Backend):
+    key = "cpp"
+    cli_name = "whisper-cli"
+
+    @property
+    def repo_dir(self) -> Path:
+        return self.env.home / "whisper.cpp"
+
+    def model_bin(self, model: str) -> Path:
+        return self.repo_dir / "models" / f"ggml-{model}.bin"
+
+    def _binary_candidates(self) -> List[Path]:
+        return [
+            self.repo_dir / "build" / "bin" / "whisper-cli",
+            self.repo_dir / "build" / "bin" / "main",
+            self.repo_dir / "main",
+            self.repo_dir / "whisper-cli",
+        ]
+
+    def cli_path(self) -> Optional[Path]:
+        # For cpp we don't fall back to PATH since the binary name is ambiguous.
+        for c in self._binary_candidates():
+            if c.exists():
+                return c
+        return None
+
+    def is_installed(self) -> bool:
+        return self.cli_path() is not None and self.model_bin(self.env.cfg.model).exists()
+
+    def install(self) -> None:
+        if not shutil.which("git"):
+            raise RuntimeError("git is required to build whisper.cpp")
+        self.env.home.mkdir(parents=True, exist_ok=True)
+        if not self.repo_dir.exists():
+            self.env._run(["git", "clone", "--depth", "1", WHISPERCPP_REPO, str(self.repo_dir)])
+        if self.cli_path() is None:
+            if shutil.which("cmake"):
+                self.env._run(["cmake", "-S", str(self.repo_dir), "-B", str(self.repo_dir / "build")])
+                self.env._run(["cmake", "--build", str(self.repo_dir / "build"),
+                                "--config", "Release", "-j"])
+            elif shutil.which("make"):
+                subprocess.run(["make", "-j"], cwd=self.repo_dir, check=True)
+            else:
+                raise RuntimeError("Need cmake or make to build whisper.cpp")
+        model = self.env.cfg.model
+        if not self.model_bin(model).exists():
+            script = self.repo_dir / "models" / "download-ggml-model.sh"
+            subprocess.run(["bash", str(script), model], cwd=self.repo_dir, check=True)
+        if self.cli_path() is None:
+            raise RuntimeError("whisper.cpp build did not produce a usable binary")
+
+    def prepare_input(self, src: Path, tmp_dir: Path) -> Path:
+        """whisper.cpp requires 16 kHz mono WAV; convert once."""
+        wav = tmp_dir / (src.stem + ".16k.wav")
+        if not wav.exists():
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(src), "-ar", "16000", "-ac", "1", str(wav)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        return wav
+
+    def build_cmd(self, input_path, tmp_out, stem, cfg, window):
+        cmd = [
+            str(self.cli_path()),
+            "-m", str(self.model_bin(cfg.model)),
+            "-f", str(input_path),
+            "-of", str(tmp_out / stem),
+            "-otxt", "-osrt", "-ovtt", "-oj",
+            "-pp",
+            "-l", (cfg.language if cfg.language and cfg.language != "auto" else "auto"),
+        ]
+        if window is not None:
+            start_ms = int(window[0] * 1000)
+            dur_ms = int((window[1] - window[0]) * 1000)
+            cmd += ["-ot", str(start_ms), "-d", str(dur_ms)]
+        return cmd
+
+
+def make_backend(key: str, env: Environment) -> Backend:
+    if key not in _BACKEND_REGISTRY:
+        raise RuntimeError(
+            f"Unknown backend '{key}'. Available: {', '.join(_BACKEND_REGISTRY)}. "
+            "Register custom backends with register_backend()."
+        )
+    return _BACKEND_REGISTRY[key](env)
+
+
+# --------------------------------------------------------------------------- #
+# Transcript merge (interval-split recovery)
+# --------------------------------------------------------------------------- #
+
+def _read(p: Path) -> str:
+    return p.read_text(encoding="utf-8", errors="replace")
+
+
+def _split_blocks(text: str) -> List[str]:
+    return [b for b in re.split(r"\n\s*\n", text.strip()) if b.strip()]
+
+
+def merge_txt(paths: List[Path]) -> str:
+    return "\n".join(_read(p).strip() for p in paths if p.exists()).strip() + "\n"
+
+
+def merge_srt(paths: List[Path]) -> str:
+    cues = []
+    for p in paths:
+        if not p.exists():
+            continue
+        for block in _split_blocks(_read(p)):
+            lines = block.splitlines()
+            if lines and lines[0].strip().isdigit():
+                lines = lines[1:]
+            if not lines:
+                continue
+            cues.append((lines[0], "\n".join(lines[1:])))
+    return "\n".join(f"{i}\n{ts}\n{body}\n" for i, (ts, body) in enumerate(cues, 1))
+
+
+def merge_vtt(paths: List[Path]) -> str:
+    cues = []
+    for p in paths:
+        if not p.exists():
+            continue
+        for block in _split_blocks(_read(p)):
+            if "-->" in block:
+                cues.append(block.strip())
+    return "WEBVTT\n\n" + "\n\n".join(cues) + "\n"
+
+
+def merge_tsv(paths: List[Path]) -> str:
+    rows = ["start\tend\ttext"]
+    for p in paths:
+        if not p.exists():
+            continue
+        for i, line in enumerate(_read(p).splitlines()):
+            if i == 0 and line.lower().startswith("start"):
+                continue
+            if line.strip():
+                rows.append(line)
+    return "\n".join(rows) + "\n"
+
+
+def merge_json(paths: List[Path]) -> str:
+    segments: List[dict] = []
+    texts: List[str] = []
+    language = None
+    for p in paths:
+        if not p.exists():
+            continue
+        try:
+            d = json.loads(_read(p))
+        except json.JSONDecodeError:
+            continue
+        language = language or d.get("language")
+        segments.extend(d.get("segments", []) or [])
+        if d.get("text"):
+            texts.append(d["text"].strip())
+    return json.dumps(
+        {"text": " ".join(texts).strip(), "segments": segments, "language": language},
+        ensure_ascii=False, indent=2,
+    )
+
+
+MERGERS: Dict[str, Callable[[List[Path]], str]] = {
+    "txt": merge_txt, "srt": merge_srt, "vtt": merge_vtt,
+    "tsv": merge_tsv, "json": merge_json,
+}
+
+
+# --------------------------------------------------------------------------- #
+# Index store
+# --------------------------------------------------------------------------- #
+
+class IndexStore:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.out_dir = cfg.output_dir
+        self.json_path = self.out_dir / "index.json"
+        self.lock_path = self.out_dir / ".lock"
+        self._lock_fh = None
+        self._save_lock = threading.Lock()
+        self.data: dict = {}
+
+    # --- lock ----------------------------------------------------------- #
+
+    def acquire_lock(self) -> None:
+        import fcntl
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self._lock_fh = open(self.lock_path, "w")
+        try:
+            fcntl.flock(self._lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RuntimeError(
+                f"Another instance holds the lock on {self.out_dir}. "
+                "Wait for it to finish or remove .lock if stale."
+            )
+        self._lock_fh.write(f"{os.getpid()} {now_iso()}\n")
+        self._lock_fh.flush()
+
+    def release_lock(self) -> None:
+        if self._lock_fh:
+            try:
+                self._lock_fh.close()
+            finally:
+                self._lock_fh = None
+
+    # --- load / save ---------------------------------------------------- #
+
+    def load(self) -> None:
+        if self.json_path.exists():
+            self.data = json.loads(_read(self.json_path))
+        else:
+            self.data = {
+                "version": 1,
+                "created_at": now_iso(),
+                "updated_at": now_iso(),
+                "config": self.cfg.public_dict(),
+                "overall": {},
+                "files": {},
+            }
+        self.data["config"] = self.cfg.public_dict()
+
+    def save(self) -> None:
+        with self._save_lock:
+            self.data["updated_at"] = now_iso()
+            self._recompute_overall()
+            tmp = self.json_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.json_path)
+            self._write_human()
+
+    def _recompute_overall(self) -> None:
+        files = self.data["files"]
+        counts: Dict[str, int] = {
+            "total": len(files), "done": 0, "partial": 0,
+            "failed": 0, "pending": 0, "in_progress": 0,
+        }
+        audio_done = 0.0
+        for e in files.values():
+            st = e.get("status", "pending")
+            counts[st] = counts.get(st, 0) + 1
+            if st in ("done", "partial"):
+                audio_done += (e.get("source", {}).get("duration_s") or 0)
+        ov = self.data.setdefault("overall", {})
+        ov.update(counts)
+        ov["audio_seconds_done"] = round(audio_done, 1)
+        ov["last_run"] = now_iso()
+
+    def _write_human(self) -> None:
+        ov = self.data.get("overall", {})
+        md = [
+            "# Transcription index",
+            "",
+            f"_Updated: {self.data.get('updated_at')}_",
+            "",
+            f"- Backend: `{self.data['config'].get('backend')}`  "
+            f"Model: `{self.data['config'].get('model')}`",
+            f"- Total: **{ov.get('total', 0)}**  "
+            f"Done: **{ov.get('done', 0)}**  Partial: {ov.get('partial', 0)}  "
+            f"Failed: {ov.get('failed', 0)}  Pending: {ov.get('pending', 0)}",
+            f"- Audio transcribed: {human_dur(ov.get('audio_seconds_done'))}",
+            "",
+            "| Source | Status | Outputs | Duration | Finished |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for rel, e in sorted(self.data["files"].items()):
+            md.append(
+                f"| {rel} | {e.get('status')} | {len(e.get('outputs', []))} | "
+                f"{human_dur(e.get('source', {}).get('duration_s'))} | "
+                f"{e.get('ended_at') or ''} |"
+            )
+        (self.out_dir / "index.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+
+        with (self.out_dir / "index.csv").open("w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["source", "status", "backend", "model", "duration_s",
+                        "outputs", "started_at", "ended_at", "attempts"])
+            for rel, e in sorted(self.data["files"].items()):
+                w.writerow([
+                    rel, e.get("status"), e.get("backend"), e.get("model"),
+                    e.get("source", {}).get("duration_s"),
+                    ";".join(e.get("outputs", [])),
+                    e.get("started_at"), e.get("ended_at"),
+                    len(e.get("attempts", [])),
+                ])
+
+    # --- entries -------------------------------------------------------- #
+
+    def entry(self, rel: str) -> dict:
+        return self.data["files"].setdefault(rel, {"status": "pending", "attempts": []})
+
+    def needs_processing(self, rel: str, src_meta: dict) -> bool:
+        e = self.data["files"].get(rel)
+        if e is None:
+            return True
+        status = e.get("status")
+        if status in ("pending", "in_progress"):
+            return True
+        if status == "failed":
+            return self.cfg.retry_failed
+        if status == "partial":
+            return self.cfg.retry_failed
+        # status == done
+        rec = e.get("source", {})
+        if self.cfg.reprocess_changed and (
+            rec.get("bytes") != src_meta["bytes"]
+            or int(rec.get("mtime", -1)) != src_meta["mtime"]
+        ):
+            return True
+        for out_rel in e.get("outputs", []):
+            if not (self.out_dir / out_rel).exists():
+                return True
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# Progress reporter
+# --------------------------------------------------------------------------- #
+
+class Reporter(threading.Thread):
+    def __init__(self, cfg: Config):
+        super().__init__(daemon=True)
+        self.cfg = cfg
+        self._lock = threading.Lock()
+        self._active: Dict[str, Tuple[float, Optional[float]]] = {}
+        self.total = 0
+        self.completed = 0
+        self.start_time = time.time()
+        self._stop = threading.Event()
+
+    def set_total(self, n: int) -> None:
+        self.total = n
+
+    def file_started(self, rel: str, duration: Optional[float]) -> None:
+        with self._lock:
+            self._active[rel] = (0.0, duration)
+
+    def file_progress(self, rel: str, pos: float) -> None:
+        with self._lock:
+            dur = self._active.get(rel, (0.0, None))[1]
+            self._active[rel] = (pos, dur)
+
+    def file_done(self, rel: str) -> None:
+        with self._lock:
+            self._active.pop(rel, None)
+            self.completed += 1
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        while not self._stop.wait(self.cfg.progress_interval):
+            self._print()
+
+    def _print(self) -> None:
+        with self._lock:
+            active = dict(self._active)
+            completed, total = self.completed, self.total
+        elapsed = time.time() - self.start_time
+        pct = (completed / total * 100) if total else 0
+        eta = (elapsed / completed * (total - completed)) if completed else None
+        parts = [
+            f"[{datetime.now().strftime('%H:%M:%S')}]",
+            f"files {completed}/{total} ({pct:.0f}%)",
+        ]
+        for rel, (pos, dur) in list(active.items())[:3]:
+            name = Path(rel).name
+            frac = f"{pos/dur*100:.0f}%" if dur else "?"
+            parts.append(f"| now: {name} {human_dur(pos)}/{human_dur(dur)} ({frac})")
+        parts.append(f"| elapsed {human_dur(elapsed)}")
+        parts.append(f"| ETA ~{human_dur(eta)}")
+        print(" ".join(parts), flush=True)
+
+
+# --------------------------------------------------------------------------- #
+# Runner: whole-file attempt → failure detection → interval split → merge
+# --------------------------------------------------------------------------- #
+
+class Runner:
+    def __init__(self, cfg: Config, backend: Backend, store: IndexStore,
+                 reporter: Reporter, stop_event: threading.Event):
+        self.cfg = cfg
+        self.backend = backend
+        self.store = store
+        self.reporter = reporter
+        self.stop_event = stop_event
+        self.ffprobe = shutil.which("ffprobe")
+
+    def probe_duration(self, path: Path) -> Optional[float]:
+        if not self.ffprobe:
+            return None
+        try:
+            out = subprocess.run(
+                [self.ffprobe, "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=nokey=1:noprint_wrappers=1", str(path)],
+                capture_output=True, text=True, timeout=60,
+            )
+            return float(out.stdout.strip())
+        except (ValueError, subprocess.SubprocessError):
+            return None
+
+    def _final_paths(self, src: Path, stem: str) -> Dict[str, Path]:
+        rel_parent = src.relative_to(self.cfg.input_dir).parent
+        base = self.cfg.output_dir / rel_parent
+        return {fmt: base / f"{stem}{ext_for(fmt)}" for fmt in self.cfg.formats}
+
+    def _run_one(self, src_for_backend: Path, stem: str, tmp_out: Path,
+                 duration: Optional[float], rel: str,
+                 window: Optional[Tuple[float, float]], log_path: Path) -> RunResult:
+        tmp_out.mkdir(parents=True, exist_ok=True)
+        cmd = self.backend.build_cmd(src_for_backend, tmp_out, stem, self.cfg, window)
+
+        def on_prog(pos: float) -> None:
+            self.reporter.file_progress(rel, pos)
+
+        res = run_process(cmd, log_path, duration, on_prog, self.cfg.timeout, self.stop_event)
+        if res.ok:
+            produced = any(
+                self.backend.produced_path(tmp_out, stem, f).exists()
+                for f in self.cfg.formats
+            )
+            if not produced:
+                return RunResult(returncode=99, timed_out=False)
+        return res
+
+    def transcribe(self, src: Path, rel: str, src_meta: dict) -> None:
+        stem = src.stem
+        entry = self.store.entry(rel)
+        entry.update({
+            "source": src_meta, "status": "in_progress",
+            "backend": self.backend.key, "model": self.cfg.model,
+            "started_at": now_iso(), "attempts": entry.get("attempts", []),
+        })
+        self.store.save()
+
+        duration = self.probe_duration(src)
+        src_meta["duration_s"] = round(duration, 2) if duration else None
+        self.reporter.file_started(rel, duration)
+        t0 = time.time()
+
+        with tempfile.TemporaryDirectory(prefix="at_", dir=self.cfg.output_dir) as td:
+            tmp = Path(td)
+            try:
+                backend_src = self.backend.prepare_input(src, tmp)
+            except subprocess.SubprocessError as exc:
+                self._fail(entry, rel, f"input prepare failed: {exc}", t0)
+                return
+
+            # ---- whole-file attempts ---- #
+            for n in range(1, self.cfg.max_attempts + 1):
+                if self.stop_event.is_set():
+                    self._fail(entry, rel, "interrupted", t0)
+                    return
+                whole_out = tmp / f"whole_{n}"
+                logp = self.cfg.output_dir / "logs" / f"{stem}.whole{n}.log"
+                res = self._run_one(backend_src, stem, whole_out, duration, rel, None, logp)
+                entry["attempts"].append({
+                    "n": n, "mode": "whole", "exit": res.returncode,
+                    "timed_out": res.timed_out, "ok": res.ok, "at": now_iso(),
+                })
+                self.store.save()
+                if res.ok:
+                    self._finalize(entry, rel, whole_out, stem, t0, partial=False)
+                    return
+
+            # ---- interval-split recovery ---- #
+            if not duration:
+                self._fail(entry, rel, "cannot split: unknown duration (ffprobe?)", t0)
+                return
+            self._split_recover(entry, rel, backend_src, stem, tmp, duration, t0)
+
+    def _split_recover(self, entry, rel, backend_src, stem, tmp, duration, t0) -> None:
+        log(f"  whole-file failed; recovering via {self.cfg.interval:.0f}s windows",
+            cfg_level=self.cfg.log_level)
+        windows: Deque[Tuple[float, float]] = deque()
+        t = 0.0
+        while t < duration:
+            windows.append((t, min(t + self.cfg.interval, duration)))
+            t += self.cfg.interval
+
+        completed: List[Tuple[Tuple[float, float], Path, bool]] = []
+        wi = 0
+        while windows:
+            if self.stop_event.is_set():
+                self._fail(entry, rel, "interrupted during split", t0)
+                return
+            w = windows.popleft()
+            wi += 1
+            wout = tmp / f"win_{wi}"
+            logp = self.cfg.output_dir / "logs" / f"{stem}.win{wi}.log"
+            res = self._run_one(backend_src, stem, wout, duration, rel, w, logp)
+            if res.ok:
+                completed.append((w, wout, True))
+            elif (w[1] - w[0]) / 2 >= self.cfg.min_interval:
+                mid = (w[0] + w[1]) / 2
+                windows.appendleft((mid, w[1]))
+                windows.appendleft((w[0], mid))
+            else:
+                completed.append((w, wout, False))
+            entry["attempts"].append({
+                "n": len(entry["attempts"]) + 1, "mode": "split",
+                "window": [round(w[0], 1), round(w[1], 1)],
+                "ok": res.ok, "exit": res.returncode, "at": now_iso(),
+            })
+            self.store.save()
+
+        good = sorted([c for c in completed if c[2]], key=lambda c: c[0][0])
+        all_ok = all(c[2] for c in completed) and bool(completed)
+        if not good:
+            self._fail(entry, rel, "all windows failed", t0)
+            return
+        self._merge_finalize(entry, rel, good, stem, t0, partial=not all_ok)
+
+    # --- finalize helpers ---------------------------------------------- #
+
+    def _finalize(self, entry, rel, src_out: Path, stem, t0, partial: bool) -> None:
+        finals = self._final_paths(self.cfg.input_dir / rel, stem)
+        outputs = []
+        for fmt, dest in finals.items():
+            src = self.backend.produced_path(src_out, stem, fmt)
+            if src.exists():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src, dest)
+                outputs.append(str(dest.relative_to(self.cfg.output_dir)))
+        self._succeed(entry, rel, outputs, t0, partial)
+
+    def _merge_finalize(self, entry, rel, good, stem, t0, partial: bool) -> None:
+        finals = self._final_paths(self.cfg.input_dir / rel, stem)
+        outputs = []
+        for fmt, dest in finals.items():
+            parts = [self.backend.produced_path(out, stem, fmt) for (_, out, _) in good]
+            merged = MERGERS[fmt]([p for p in parts if p.exists()])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(merged, encoding="utf-8")
+            outputs.append(str(dest.relative_to(self.cfg.output_dir)))
+        self._succeed(entry, rel, outputs, t0, partial)
+
+    def _succeed(self, entry, rel, outputs, t0, partial: bool) -> None:
+        entry.update({
+            "status": "partial" if partial else "done",
+            "outputs": outputs, "ended_at": now_iso(),
+            "duration_s": round(time.time() - t0, 1),
+        })
+        self.store.save()
+        self.reporter.file_done(rel)
+        label = "PARTIAL" if partial else "done"
+        log(f"  {label}: {rel} -> {len(outputs)} file(s)", cfg_level=self.cfg.log_level)
+
+    def _fail(self, entry, rel, msg, t0) -> None:
+        entry.update({
+            "status": "failed", "error": msg, "ended_at": now_iso(),
+            "duration_s": round(time.time() - t0, 1),
+        })
+        self.store.save()
+        self.reporter.file_done(rel)
+        log(f"  FAILED: {rel} ({msg})", cfg_level=self.cfg.log_level)
+
+
+# --------------------------------------------------------------------------- #
+# Discovery + App
+# --------------------------------------------------------------------------- #
+
+def discover_files(cfg: Config) -> List[Path]:
+    exts = {("." + e.lower().lstrip(".")) for e in cfg.extensions}
+    it = cfg.input_dir.rglob("*") if cfg.recursive else cfg.input_dir.glob("*")
+    return sorted(p for p in it if p.is_file() and p.suffix.lower() in exts)
+
+
+def src_meta_for(path: Path) -> dict:
+    st = path.stat()
+    return {"relpath": None, "bytes": st.st_size, "mtime": int(st.st_mtime)}
+
+
+def interactive_backend(default: str) -> str:
+    keys = list(_BACKEND_REGISTRY.keys())
+    labels = {
+        "openai": "openai-whisper  (pip, original, heaviest)",
+        "faster": "faster-whisper  (faster, lower RAM)",
+        "cpp":    "whisper.cpp     (native binary, great on Mac)",
+    }
+    print("Select a transcription backend:")
+    for i, k in enumerate(keys, 1):
+        mark = " [default]" if k == default else ""
+        print(f"  {i}) {k:<7} - {labels.get(k, k)}{mark}")
+    try:
+        raw = input(f"Choice [1-{len(keys)}] (default: {default}): ").strip()
+    except EOFError:
+        return default
+    if not raw:
+        return default
+    if raw in keys:
+        return raw
+    if raw.isdigit() and 1 <= int(raw) <= len(keys):
+        return keys[int(raw) - 1]
+    return default
+
+
+class App:
+    def __init__(self, cfg: Config, backend_was_explicit: bool):
+        self.cfg = cfg
+        self.backend_was_explicit = backend_was_explicit
+        self.env = Environment(cfg)
+        self.stop_event = threading.Event()
+
+    def _select_backend(self, store: IndexStore) -> str:
+        remembered = store.data.get("config", {}).get("backend")
+        if not self.backend_was_explicit and remembered in _BACKEND_REGISTRY:
+            return remembered
+        if not self.backend_was_explicit and not self.cfg.yes and sys.stdin.isatty():
+            return interactive_backend(self.cfg.backend)
+        return self.cfg.backend
+
+    def run(self) -> int:
+        if not self.cfg.input_dir.is_dir():
+            print(f"error: input dir not found: {self.cfg.input_dir}", file=sys.stderr)
+            return 2
+        self.cfg.output_dir.mkdir(parents=True, exist_ok=True)
+
+        store = IndexStore(self.cfg)
+        store.acquire_lock()
+        try:
+            store.load()
+            self.cfg.backend = self._select_backend(store)
+            store.data["config"] = self.cfg.public_dict()
+
+            files = discover_files(self.cfg)
+            todo: List[Tuple[Path, str, dict]] = []
+            for f in files:
+                rel = str(f.relative_to(self.cfg.input_dir))
+                meta = src_meta_for(f)
+                meta["relpath"] = rel
+                if store.needs_processing(rel, meta):
+                    todo.append((f, rel, meta))
+
+            log(
+                f"Backend: {self.cfg.backend} | model: {self.cfg.model} | "
+                f"discovered {len(files)} audio file(s), {len(todo)} to process.",
+                cfg_level=self.cfg.log_level,
+            )
+
+            if self.cfg.dry_run:
+                for _, rel, _ in todo:
+                    print(f"  would transcribe: {rel}")
+                store.save()
+                return 0
+
+            if not todo:
+                log("Nothing to do — index is up to date.", cfg_level=self.cfg.log_level)
+                store.save()
+                return 0
+
+            # Environment + backend
+            self.env.ensure_ffmpeg()
+            backend = make_backend(self.cfg.backend, self.env)
+            if not backend.is_installed():
+                log(f"Installing backend '{self.cfg.backend}' ...", cfg_level=self.cfg.log_level)
+                backend.install()
+                if not backend.is_installed():
+                    print("error: backend install did not produce a usable CLI", file=sys.stderr)
+                    return 3
+
+            def handle_sigint(signum, frame):
+                log("\nInterrupt — finishing current window then stopping ...",
+                    cfg_level=self.cfg.log_level)
+                self.stop_event.set()
+            signal.signal(signal.SIGINT, handle_sigint)
+
+            reporter = Reporter(self.cfg)
+            reporter.set_total(len(todo))
+            reporter.start()
+            runner = Runner(self.cfg, backend, store, reporter, self.stop_event)
+
+            try:
+                if self.cfg.jobs > 1:
+                    self._run_parallel(runner, todo)
+                else:
+                    for f, rel, meta in todo:
+                        if self.stop_event.is_set():
+                            break
+                        log(f"Transcribing {rel} ...", cfg_level=self.cfg.log_level)
+                        runner.transcribe(f, rel, meta)
+            finally:
+                reporter.stop()
+                store.save()
+
+            ov = store.data["overall"]
+            log(
+                f"\nDone. done={ov.get('done',0)} partial={ov.get('partial',0)} "
+                f"failed={ov.get('failed',0)} pending={ov.get('pending',0)}",
+                cfg_level=self.cfg.log_level,
+            )
+            return 0 if not ov.get("failed") else 1
+        finally:
+            store.release_lock()
+
+    def _run_parallel(self, runner: Runner, todo) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=self.cfg.jobs) as ex:
+            futs = [
+                ex.submit(runner.transcribe, f, rel, meta)
+                for f, rel, meta in todo
+                if not self.stop_event.is_set()
+            ]
+            for fut in futs:
+                fut.result()
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def build_parser() -> argparse.ArgumentParser:
+    backend_choices = list(_BACKEND_REGISTRY.keys())
+    p = argparse.ArgumentParser(
+        prog="transcribe",
+        description=(
+            "Batch audio transcription with a resumable index and "
+            "crash-resistant interval-split recovery.\n"
+            "New backends can be registered with register_backend()."
+        ),
+    )
+    p.add_argument("input_dir", type=Path, help="folder containing audio files")
+    p.add_argument("output_dir", type=Path, help="folder for transcripts + index")
+    p.add_argument(
+        "--backend", choices=backend_choices, default=None,
+        help=f"transcription backend: {', '.join(backend_choices)} "
+             "(prompts on first run if omitted; remembered in index)",
+    )
+    p.add_argument("--model", default="base",
+                   help="model size: tiny/base/small/medium/large-v3 (default: base)")
+    p.add_argument("--language", default="auto")
+    p.add_argument("--formats", default=",".join(DEFAULT_FORMATS),
+                   help=f"comma list from {','.join(ALL_FORMATS)} (default: {','.join(DEFAULT_FORMATS)})")
+    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    p.add_argument("--recursive", dest="recursive", action="store_true", default=True)
+    p.add_argument("--no-recursive", dest="recursive", action="store_false")
+    p.add_argument("--extensions", default=",".join(DEFAULT_EXTS))
+    p.add_argument("--retry-failed", action="store_true",
+                   help="re-attempt files marked failed or partial")
+    p.add_argument("--no-reprocess-changed", dest="reprocess_changed",
+                   action="store_false", default=True,
+                   help="skip files whose source hash/size changed")
+    p.add_argument("--interval", type=float, default=600.0,
+                   help="split-recovery window size in seconds (default: 600)")
+    p.add_argument("--min-interval", type=float, default=60.0,
+                   help="minimum window size before giving up halving (default: 60)")
+    p.add_argument("--timeout", type=float, default=1800.0,
+                   help="kill a stalled job after N s with no output (default: 1800)")
+    p.add_argument("--max-attempts", type=int, default=1,
+                   help="whole-file tries before falling back to split (default: 1)")
+    p.add_argument("--progress-interval", type=float, default=5.0,
+                   help="progress report cadence in seconds (default: 5)")
+    p.add_argument("--jobs", type=int, default=1,
+                   help="files to transcribe in parallel (default: 1)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="list what would be transcribed, change nothing")
+    p.add_argument("--yes", action="store_true",
+                   help="non-interactive; accept all defaults/prompts")
+    p.add_argument("--auto-install-system", action="store_true",
+                   help="auto-install ffmpeg via brew/apt/dnf/pacman")
+    p.add_argument("--log-level", choices=["quiet", "info", "debug"], default="info")
+    p.add_argument("--home", type=Path, default=DEFAULT_HOME,
+                   help=f"dir for managed venv and model files (default: {DEFAULT_HOME})")
+    p.add_argument("--check-env", action="store_true",
+                   help="report environment / backend status and exit")
+    return p
+
+
+def parse_args(argv: List[str]) -> Tuple[Config, bool, bool]:
+    args = build_parser().parse_args(argv)
+    formats = [f.strip() for f in args.formats.split(",") if f.strip()]
+    bad = [f for f in formats if f not in ALL_FORMATS]
+    if bad:
+        build_parser().error(f"unknown format(s): {bad}; choose from {ALL_FORMATS}")
+    cfg = Config(
+        input_dir=args.input_dir.expanduser().resolve(),
+        output_dir=args.output_dir.expanduser().resolve(),
+        backend=args.backend or "openai",
+        model=args.model,
+        language=args.language,
+        formats=formats,
+        device=args.device,
+        recursive=args.recursive,
+        extensions=[e.strip() for e in args.extensions.split(",") if e.strip()],
+        retry_failed=args.retry_failed,
+        reprocess_changed=args.reprocess_changed,
+        interval=args.interval,
+        min_interval=args.min_interval,
+        timeout=args.timeout,
+        max_attempts=args.max_attempts,
+        progress_interval=args.progress_interval,
+        jobs=args.jobs,
+        dry_run=args.dry_run,
+        yes=args.yes,
+        auto_install_system=args.auto_install_system,
+        log_level=args.log_level,
+        home=args.home.expanduser().resolve(),
+    )
+    return cfg, (args.backend is not None), args.check_env
+
+
+def check_env(cfg: Config) -> int:
+    env = Environment(cfg)
+    ffmpeg, ffprobe = env.find_ffmpeg()
+    print(f"home:             {cfg.home}")
+    print(f"managed venv:     {env.venv_python} "
+          f"({'present' if env.venv_python.exists() else 'missing'})")
+    print(f"ffmpeg:           {ffmpeg or 'MISSING'}")
+    print(f"ffprobe:          {ffprobe or 'MISSING'}")
+    print(f"registered backends: {', '.join(_BACKEND_REGISTRY)}")
+    all_ok = bool(ffmpeg and ffprobe)
+    for key in _BACKEND_REGISTRY:
+        b = make_backend(key, env)
+        try:
+            installed = b.is_installed()
+            where = str(b.cli_path()) if installed else "not found"
+        except Exception as exc:
+            installed, where = False, str(exc)
+        status = "installed" if installed else "not installed"
+        print(f"  backend {key:<7}  {status:<14}  {where}")
+        if installed:
+            all_ok = True
+    return 0 if all_ok else 1
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    cfg, backend_explicit, do_check = parse_args(argv if argv is not None else sys.argv[1:])
+    if do_check:
+        return check_env(cfg)
+    try:
+        return App(cfg, backend_explicit).run()
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

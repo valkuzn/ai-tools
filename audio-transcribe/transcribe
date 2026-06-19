@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Valentin K Kuznetsov (https://github.com/valkuzn)
+# All rights reserved.
+#
+# Thin shim so the tool runs as `./transcribe IN OUT ...`
+# regardless of the caller's working directory.
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 "$DIR/transcribe.py" "$@"
