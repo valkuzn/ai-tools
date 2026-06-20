@@ -68,6 +68,8 @@ WHISPERCPP_REPO = "https://github.com/ggerganov/whisper.cpp"
 _TS_RE = re.compile(r"-->\s*((?:\d{1,2}:){1,2}\d{2}[.,]\d+)\s*\]")
 # whisper.cpp `--print-progress`: `progress = 42%`
 _PCT_RE = re.compile(r"progress\s*=\s*(\d+)\s*%")
+# openai-whisper warning when no GPU is available; signals very slow CPU-only inference.
+_CPU_WARN_RE = re.compile(r"FP16 is not supported on CPU", re.IGNORECASE)
 
 
 def now_iso() -> str:
@@ -163,7 +165,7 @@ class Config:
     # --- crash recovery ----------------------------------------------------- #
     interval: float = 600.0         # time-window size (seconds) for split recovery
     min_interval: float = 60.0      # smallest window before giving up adaptive halving
-    timeout: float = 1800.0         # kill a process after this many seconds of no output
+    timeout: float = 3600.0         # kill a process after this many seconds of no output
     max_attempts: int = 1           # whole-file attempts before falling back to windowed mode
 
     # --- progress and control ----------------------------------------------- #
@@ -316,12 +318,22 @@ def run_process(
             errors="replace",
         )
 
+        cpu_warned = [False]
+
         def reader():
             assert proc.stdout is not None
             for line in proc.stdout:
                 logf.write(line)
                 logf.flush()
                 last_activity[0] = time.time()
+                if not cpu_warned[0] and _CPU_WARN_RE.search(line):
+                    cpu_warned[0] = True
+                    print(
+                        "WARNING: backend is running in CPU-only mode (no GPU / FP16 support). "
+                        "Inference will be very slow — consider using --model base or increasing "
+                        "--stall-timeout (current: {:.0f} s).".format(timeout),
+                        flush=True,
+                    )
                 pos = parse_progress_line(line, duration)
                 if pos is not None and on_progress:
                     on_progress(pos)
@@ -1424,11 +1436,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     rec.add_argument(
-        "--stall-timeout", dest="timeout", type=float, default=1800.0,
+        "--stall-timeout", dest="timeout", type=float, default=3600.0,
         metavar="SECONDS",
         help=(
             "Kill a transcription process that produces no output for this many seconds. "
-            "Useful for detecting GPU hangs or silent crashes. (default: 1800 s = 30 min)"
+            "CPU-only inference (no GPU) can be very slow and may not emit output for a long time "
+            "between segments — raise this value if you are using a large model on CPU. "
+            "(default: 3600 s = 1 h)"
         ),
     )
     rec.add_argument(
