@@ -138,7 +138,7 @@ def log(msg: str, level: str = "info", cfg_level: str = "info") -> None:
 class Config:
     input_dir: Path
     output_dir: Path
-    backend: str = "openai"
+    backend: str = "openai-whisper"
     model: str = "base"
     language: str = "auto"
     formats: List[str] = field(default_factory=lambda: list(DEFAULT_FORMATS))
@@ -154,7 +154,7 @@ class Config:
     progress_interval: float = 5.0
     jobs: int = 1
     dry_run: bool = False
-    yes: bool = False
+    non_interactive: bool = False
     auto_install_system: bool = False
     log_level: str = "info"
     home: Path = DEFAULT_HOME
@@ -459,21 +459,21 @@ class _PipWhisperBackend(Backend):
 
 @register_backend
 class OpenAIWhisperBackend(_PipWhisperBackend):
-    key = "openai"
+    key = "openai-whisper"
     pip_packages = ["openai-whisper"]
     cli_name = "whisper"
 
 
 @register_backend
 class FasterWhisperBackend(_PipWhisperBackend):
-    key = "faster"
+    key = "faster-whisper"
     pip_packages = ["faster-whisper", "whisper-ctranslate2"]
     cli_name = "whisper-ctranslate2"
 
 
 @register_backend
 class WhisperCppBackend(Backend):
-    key = "cpp"
+    key = "whisper-cpp"
     cli_name = "whisper-cli"
 
     @property
@@ -1092,14 +1092,14 @@ def interactive_backend(default: str) -> str:
     """Prompt the user to choose a backend from the registry; returns the default on empty input."""
     keys = list(_BACKEND_REGISTRY.keys())
     labels = {
-        "openai": "openai-whisper  (pip, original, heaviest)",
-        "faster": "faster-whisper  (faster, lower RAM)",
-        "cpp":    "whisper.cpp     (native binary, great on Mac)",
+        "openai-whisper": "original OpenAI implementation — pip install, ~2 GB (torch), most compatible",
+        "faster-whisper": "CTranslate2 reimplementation — ~4× faster, lower RAM, same accuracy",
+        "whisper-cpp":    "native C++ binary — no Python/torch, best on Apple Silicon, smallest footprint",
     }
     print("Select a transcription backend:")
     for i, k in enumerate(keys, 1):
         mark = " [default]" if k == default else ""
-        print(f"  {i}) {k:<7} - {labels.get(k, k)}{mark}")
+        print(f"  {i}) {k:<16} - {labels.get(k, k)}{mark}")
     try:
         raw = input(f"Choice [1-{len(keys)}] (default: {default}): ").strip()
     except EOFError:
@@ -1125,7 +1125,7 @@ class App:
         remembered = store.data.get("config", {}).get("backend")
         if not self.backend_was_explicit and remembered in _BACKEND_REGISTRY:
             return remembered
-        if not self.backend_was_explicit and not self.cfg.yes and sys.stdin.isatty():
+        if not self.backend_was_explicit and not self.cfg.non_interactive and sys.stdin.isatty():
             return interactive_backend(self.cfg.backend)
         return self.cfg.backend
 
@@ -1235,56 +1235,213 @@ def build_parser() -> argparse.ArgumentParser:
     backend_choices = list(_BACKEND_REGISTRY.keys())
     p = argparse.ArgumentParser(
         prog="transcribe",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Batch audio transcription with a resumable index and "
-            "crash-resistant interval-split recovery.\n"
-            "New backends can be registered with register_backend()."
+            "Batch audio-to-text transcription with a resumable index and\n"
+            "crash-resistant interval-split recovery.\n\n"
+            "On first run you will be prompted to choose a transcription engine\n"
+            "(backend). That choice is saved in the output index and reused\n"
+            "automatically on subsequent runs. Use --backend to override it."
         ),
     )
-    p.add_argument("input_dir", type=Path, help="folder containing audio files")
-    p.add_argument("output_dir", type=Path, help="folder for transcripts + index")
+
+    # --- positional -------------------------------------------------------- #
     p.add_argument(
-        "--backend", choices=backend_choices, default=None,
-        help=f"transcription backend: {', '.join(backend_choices)} "
-             "(prompts on first run if omitted; remembered in index)",
+        "input_dir", type=Path,
+        help="Directory containing the audio files to transcribe.",
     )
-    p.add_argument("--model", default="base",
-                   help="model size: tiny/base/small/medium/large-v3 (default: base)")
-    p.add_argument("--language", default="auto")
-    p.add_argument("--formats", default=",".join(DEFAULT_FORMATS),
-                   help=f"comma list from {','.join(ALL_FORMATS)} (default: {','.join(DEFAULT_FORMATS)})")
-    p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
-    p.add_argument("--recursive", dest="recursive", action="store_true", default=True)
-    p.add_argument("--no-recursive", dest="recursive", action="store_false")
-    p.add_argument("--extensions", default=",".join(DEFAULT_EXTS))
-    p.add_argument("--retry-failed", action="store_true",
-                   help="re-attempt files marked failed or partial")
-    p.add_argument("--no-reprocess-changed", dest="reprocess_changed",
-                   action="store_false", default=True,
-                   help="skip files whose source hash/size changed")
-    p.add_argument("--interval", type=float, default=600.0,
-                   help="split-recovery window size in seconds (default: 600)")
-    p.add_argument("--min-interval", type=float, default=60.0,
-                   help="minimum window size before giving up halving (default: 60)")
-    p.add_argument("--timeout", type=float, default=1800.0,
-                   help="kill a stalled job after N s with no output (default: 1800)")
-    p.add_argument("--max-attempts", type=int, default=1,
-                   help="whole-file tries before falling back to split (default: 1)")
-    p.add_argument("--progress-interval", type=float, default=5.0,
-                   help="progress report cadence in seconds (default: 5)")
-    p.add_argument("--jobs", type=int, default=1,
-                   help="files to transcribe in parallel (default: 1)")
-    p.add_argument("--dry-run", action="store_true",
-                   help="list what would be transcribed, change nothing")
-    p.add_argument("--yes", action="store_true",
-                   help="non-interactive; accept all defaults/prompts")
-    p.add_argument("--auto-install-system", action="store_true",
-                   help="auto-install ffmpeg via brew/apt/dnf/pacman")
-    p.add_argument("--log-level", choices=["quiet", "info", "debug"], default="info")
-    p.add_argument("--home", type=Path, default=DEFAULT_HOME,
-                   help=f"dir for managed venv and model files (default: {DEFAULT_HOME})")
-    p.add_argument("--check-env", action="store_true",
-                   help="report environment / backend status and exit")
+    p.add_argument(
+        "output_dir", type=Path,
+        help=(
+            "Directory where transcripts and the index file will be written. "
+            "The directory structure of INPUT_DIR is mirrored here."
+        ),
+    )
+
+    # --- engine / model ---------------------------------------------------- #
+    eng = p.add_argument_group("Engine and model")
+    eng.add_argument(
+        "--backend", choices=backend_choices, default=None, metavar="ENGINE",
+        help=(
+            f"Transcription engine to use. Available: {', '.join(backend_choices)}. "
+            "If omitted, you will be prompted on the first run and the choice will "
+            "be remembered in the output index for future runs. "
+            "Use --non-interactive to skip the prompt and accept the default."
+        ),
+    )
+    eng.add_argument(
+        "--model", default="base", metavar="NAME",
+        help=(
+            "Model size to load. Larger models are more accurate but slower and "
+            "require more RAM/VRAM. "
+            "Options: tiny, base, small, medium, large-v3. (default: base)"
+        ),
+    )
+    eng.add_argument(
+        "--language", default="auto", metavar="CODE",
+        help=(
+            "Two-letter language code of the spoken language, e.g. 'en', 'fr', 'de'. "
+            "Use 'auto' to let the engine detect the language automatically. (default: auto)"
+        ),
+    )
+    eng.add_argument(
+        "--formats", default=",".join(DEFAULT_FORMATS), metavar="LIST",
+        help=(
+            "Comma-separated list of transcript formats to write for each file. "
+            f"Available: {', '.join(ALL_FORMATS)}. "
+            "txt = plain text; srt = SubRip subtitles; vtt = WebVTT subtitles; "
+            "json = structured output with word-level timestamps; tsv = tab-separated. "
+            f"(default: {','.join(DEFAULT_FORMATS)})"
+        ),
+    )
+    eng.add_argument(
+        "--device", default="auto", choices=["auto", "cpu", "cuda"],
+        help=(
+            "Hardware device to run the model on. "
+            "'auto' lets the engine choose (GPU if available, CPU otherwise). "
+            "'cuda' requires an NVIDIA GPU with CUDA drivers installed. (default: auto)"
+        ),
+    )
+
+    # --- file discovery ---------------------------------------------------- #
+    disc = p.add_argument_group("File discovery")
+    disc.add_argument(
+        "--recursive", dest="recursive", action="store_true", default=True,
+        help="Search all subdirectories of INPUT_DIR for audio files. (default: on)",
+    )
+    disc.add_argument(
+        "--no-recursive", dest="recursive", action="store_false",
+        help="Only scan the top level of INPUT_DIR; do not descend into subdirectories.",
+    )
+    disc.add_argument(
+        "--extensions", default=",".join(DEFAULT_EXTS), metavar="LIST",
+        help=(
+            "Comma-separated list of file extensions (without dots) to treat as audio. "
+            f"(default: {','.join(DEFAULT_EXTS)})"
+        ),
+    )
+    disc.add_argument(
+        "--retry-failed", action="store_true",
+        help=(
+            "Re-attempt files that were previously marked 'failed' or 'partial' in the "
+            "index. Without this flag those files are skipped on subsequent runs."
+        ),
+    )
+    disc.add_argument(
+        "--no-reprocess-changed", dest="reprocess_changed",
+        action="store_false", default=True,
+        help=(
+            "Skip re-transcription even if a source file's size or modification time "
+            "has changed since the last run. By default, changed files are re-processed."
+        ),
+    )
+
+    # --- crash recovery ---------------------------------------------------- #
+    rec = p.add_argument_group(
+        "Crash recovery",
+        "If a whole-file transcription fails (crash, OOM, stall), the tool retries by\n"
+        "splitting the audio timeline into windows and transcribing each window\n"
+        "separately. The audio file itself is never modified or split.",
+    )
+    rec.add_argument(
+        "--window-duration", dest="interval", type=float, default=600.0,
+        metavar="SECONDS",
+        help=(
+            "Duration (in seconds) of each time window used during crash-recovery. "
+            "Smaller values reduce memory pressure but increase overhead. (default: 600 s = 10 min)"
+        ),
+    )
+    rec.add_argument(
+        "--min-window-duration", dest="min_interval", type=float, default=60.0,
+        metavar="SECONDS",
+        help=(
+            "Minimum window duration (in seconds) when adaptively halving a failing window. "
+            "A window smaller than this is abandoned rather than halved further. (default: 60 s)"
+        ),
+    )
+    rec.add_argument(
+        "--stall-timeout", dest="timeout", type=float, default=1800.0,
+        metavar="SECONDS",
+        help=(
+            "Kill a transcription process that produces no output for this many seconds. "
+            "Useful for detecting GPU hangs or silent crashes. (default: 1800 s = 30 min)"
+        ),
+    )
+    rec.add_argument(
+        "--max-attempts", type=int, default=1,
+        help=(
+            "Number of times to attempt whole-file transcription before falling back "
+            "to window-based recovery. (default: 1)"
+        ),
+    )
+
+    # --- progress and control ---------------------------------------------- #
+    ctrl = p.add_argument_group("Progress and control")
+    ctrl.add_argument(
+        "--progress-interval", type=float, default=5.0, metavar="SECONDS",
+        help=(
+            "How often (in seconds) to print a progress line showing files completed, "
+            "current file position, elapsed time, and estimated time remaining. (default: 5 s)"
+        ),
+    )
+    ctrl.add_argument(
+        "--jobs", type=int, default=1,
+        help=(
+            "Number of audio files to transcribe in parallel. Transcription is "
+            "CPU/GPU-intensive; values above 1 are only beneficial if you have "
+            "multiple GPUs or very fast CPUs. (default: 1)"
+        ),
+    )
+    ctrl.add_argument(
+        "--dry-run", action="store_true",
+        help=(
+            "Print the list of files that would be transcribed without actually "
+            "running the engine. Useful for verifying discovery and skip logic."
+        ),
+    )
+    ctrl.add_argument(
+        "--non-interactive", dest="non_interactive", action="store_true",
+        help=(
+            "Run without any interactive prompts. Uses the value of --backend (or the "
+            "engine remembered in the index) and applies all other flags as given. "
+            "Required when running in scripts or CI pipelines."
+        ),
+    )
+    ctrl.add_argument(
+        "--install-system-deps", dest="auto_install_system", action="store_true",
+        help=(
+            "Automatically install missing system-level dependencies (currently: ffmpeg) "
+            "using the detected package manager (brew, apt-get, dnf, or pacman). "
+            "Without this flag the tool prints the install command and exits."
+        ),
+    )
+    ctrl.add_argument(
+        "--log-level", choices=["quiet", "info", "debug"], default="info",
+        help=(
+            "Output verbosity. 'quiet' prints only errors; 'info' prints progress and "
+            "status updates (default); 'debug' prints every command and decision made."
+        ),
+    )
+
+    # --- paths ------------------------------------------------------------- #
+    paths = p.add_argument_group("Paths")
+    paths.add_argument(
+        "--home", type=Path, default=DEFAULT_HOME, metavar="DIR",
+        help=(
+            "Directory used to store the managed Python virtualenv and downloaded model "
+            "files. Can also be set via the AUDIO_TRANSCRIBE_HOME environment variable. "
+            f"(default: {DEFAULT_HOME})"
+        ),
+    )
+    paths.add_argument(
+        "--check-env", action="store_true",
+        help=(
+            "Check and print the status of all environment dependencies "
+            "(ffmpeg, managed virtualenv, each registered engine) then exit. "
+            "Useful for verifying setup before starting a long batch run."
+        ),
+    )
+
     return p
 
 
@@ -1298,7 +1455,7 @@ def parse_args(argv: List[str]) -> Tuple[Config, bool, bool]:
     cfg = Config(
         input_dir=args.input_dir.expanduser().resolve(),
         output_dir=args.output_dir.expanduser().resolve(),
-        backend=args.backend or "openai",
+        backend=args.backend or "openai-whisper",
         model=args.model,
         language=args.language,
         formats=formats,
@@ -1314,7 +1471,7 @@ def parse_args(argv: List[str]) -> Tuple[Config, bool, bool]:
         progress_interval=args.progress_interval,
         jobs=args.jobs,
         dry_run=args.dry_run,
-        yes=args.yes,
+        non_interactive=args.non_interactive,
         auto_install_system=args.auto_install_system,
         log_level=args.log_level,
         home=args.home.expanduser().resolve(),
@@ -1341,7 +1498,7 @@ def check_env(cfg: Config) -> int:
         except Exception as exc:
             installed, where = False, str(exc)
         status = "installed" if installed else "not installed"
-        print(f"  backend {key:<7}  {status:<14}  {where}")
+        print(f"  backend {key:<16}  {status:<14}  {where}")
         if installed:
             all_ok = True
     return 0 if all_ok else 1
