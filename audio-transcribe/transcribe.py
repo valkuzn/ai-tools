@@ -136,28 +136,46 @@ def log(msg: str, level: str = "info", cfg_level: str = "info") -> None:
 
 @dataclass
 class Config:
-    input_dir: Path
-    output_dir: Path
-    backend: str = "openai-whisper"
-    model: str = "base"
-    language: str = "auto"
-    formats: List[str] = field(default_factory=lambda: list(DEFAULT_FORMATS))
-    device: str = "auto"
-    recursive: bool = True
-    extensions: List[str] = field(default_factory=lambda: list(DEFAULT_EXTS))
-    retry_failed: bool = False
-    reprocess_changed: bool = True
-    interval: float = 600.0
-    min_interval: float = 60.0
-    timeout: float = 1800.0
-    max_attempts: int = 1
-    progress_interval: float = 5.0
-    jobs: int = 1
-    dry_run: bool = False
-    non_interactive: bool = False
-    auto_install_system: bool = False
-    log_level: str = "info"
-    home: Path = DEFAULT_HOME
+    """All runtime settings for one invocation, parsed from CLI args and carried through the app.
+
+    Fields mirror the CLI flags one-to-one; see build_parser() for the full
+    descriptions shown to users.  public_dict() selects the subset that is
+    persisted in index.json so subsequent runs can reproduce the same behavior.
+    """
+
+    # --- required positional ------------------------------------------------ #
+    input_dir: Path                 # folder containing the source audio files
+    output_dir: Path                # folder where transcripts and the index are written
+
+    # --- engine / model ----------------------------------------------------- #
+    backend: str = "openai-whisper" # registered backend key (see _BACKEND_REGISTRY)
+    model: str = "base"             # whisper model size: tiny/base/small/medium/large-v3
+    language: str = "auto"          # two-letter language code, or "auto" for detection
+    formats: List[str] = field(default_factory=lambda: list(DEFAULT_FORMATS))  # output formats
+    device: str = "auto"            # compute device: auto / cpu / cuda
+
+    # --- file discovery ----------------------------------------------------- #
+    recursive: bool = True          # descend into subdirectories of input_dir
+    extensions: List[str] = field(default_factory=lambda: list(DEFAULT_EXTS))  # audio extensions
+    retry_failed: bool = False      # re-attempt files marked failed or partial in the index
+    reprocess_changed: bool = True  # re-transcribe files whose size/mtime changed
+
+    # --- crash recovery ----------------------------------------------------- #
+    interval: float = 600.0         # time-window size (seconds) for split recovery
+    min_interval: float = 60.0      # smallest window before giving up adaptive halving
+    timeout: float = 1800.0         # kill a process after this many seconds of no output
+    max_attempts: int = 1           # whole-file attempts before falling back to windowed mode
+
+    # --- progress and control ----------------------------------------------- #
+    progress_interval: float = 5.0  # how often (seconds) to print a progress line
+    jobs: int = 1                   # number of files to transcribe in parallel
+    dry_run: bool = False           # list pending files without running the engine
+    non_interactive: bool = False   # skip all prompts; required for scripts/CI
+    auto_install_system: bool = False  # auto-install ffmpeg via system package manager
+    log_level: str = "info"         # verbosity: quiet / info / debug
+
+    # --- paths -------------------------------------------------------------- #
+    home: Path = DEFAULT_HOME       # root dir for the managed venv and model files
 
     def public_dict(self) -> dict:
         """Return the subset of config fields that are persisted in index.json."""
@@ -178,10 +196,18 @@ class Config:
 # --------------------------------------------------------------------------- #
 
 class Environment:
+    """Manages the execution environment: a dedicated Python virtualenv and system tool detection.
+
+    Backend packages are installed into an isolated virtualenv under `cfg.home`
+    so they never touch the system or user Python installation.  ffmpeg and its
+    companion tools are required by all backends and detected on the system PATH;
+    the class can optionally install them via the detected package manager.
+    """
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.home = cfg.home
-        self.venv_dir = self.home / "venv"
+        self.home = cfg.home                # root dir for venv and model files
+        self.venv_dir = self.home / "venv"  # path of the managed virtualenv
 
     @property
     def venv_python(self) -> Path:
@@ -253,8 +279,10 @@ class Environment:
 
 @dataclass
 class RunResult:
-    returncode: int
-    timed_out: bool
+    """Outcome of a single backend subprocess invocation."""
+
+    returncode: int   # exit code from the process (0 = success; 137 = OOM kill, etc.)
+    timed_out: bool   # True if the stall watchdog killed the process
 
     @property
     def ok(self) -> bool:
@@ -365,11 +393,11 @@ class Backend:
     """Abstract base for transcription backends.
 
     Subclass and implement build_cmd() at minimum.  Override the rest to
-    customise install behaviour, input preparation, and output discovery.
+    customize install behavior, input preparation, and output discovery.
     """
     key: str = "base"          # unique slug used in --backend / index.json
-    pip_packages: List[str] = []
-    cli_name: str = ""
+    pip_packages: List[str] = []   # packages to pip-install into the managed venv
+    cli_name: str = ""             # executable name searched on PATH and in the managed venv
 
     def __init__(self, env: Environment):
         self.env = env
@@ -436,7 +464,7 @@ class Backend:
 # --------------------------------------------------------------------------- #
 
 class _PipWhisperBackend(Backend):
-    """Shared behaviour for openai-whisper and whisper-ctranslate2 (drop-in CLI)."""
+    """Shared behavior for openai-whisper and whisper-ctranslate2 (drop-in CLI)."""
 
     def build_cmd(self, input_path, tmp_out, stem, cfg, window):
         """Build the whisper/whisper-ctranslate2 CLI command, adding --clip_timestamps for windowed passes."""
@@ -459,22 +487,28 @@ class _PipWhisperBackend(Backend):
 
 @register_backend
 class OpenAIWhisperBackend(_PipWhisperBackend):
-    key = "openai-whisper"
-    pip_packages = ["openai-whisper"]
-    cli_name = "whisper"
+    """The original OpenAI Whisper Python package (heaviest; ~2 GB with PyTorch)."""
+
+    key = "openai-whisper"           # --backend openai-whisper
+    pip_packages = ["openai-whisper"] # installed into the managed venv if not on PATH
+    cli_name = "whisper"             # binary name; detected on PATH first (e.g. pipx install)
 
 
 @register_backend
 class FasterWhisperBackend(_PipWhisperBackend):
-    key = "faster-whisper"
-    pip_packages = ["faster-whisper", "whisper-ctranslate2"]
-    cli_name = "whisper-ctranslate2"
+    """CTranslate2-based re-implementation: ~4× faster and uses ~½ the RAM of openai-whisper."""
+
+    key = "faster-whisper"                                   # --backend faster-whisper
+    pip_packages = ["faster-whisper", "whisper-ctranslate2"] # second package provides the CLI binary
+    cli_name = "whisper-ctranslate2"                         # binary name; detected on PATH first
 
 
 @register_backend
 class WhisperCppBackend(Backend):
-    key = "whisper-cpp"
-    cli_name = "whisper-cli"
+    """Native C++ port of Whisper; best on macOS (Metal) and for minimal-dependency setups."""
+
+    key = "whisper-cpp"    # --backend whisper-cpp
+    cli_name = "whisper-cli"  # built binary; searched in the managed home build tree
 
     @property
     def repo_dir(self) -> Path:
@@ -660,14 +694,22 @@ MERGERS: Dict[str, Callable[[List[Path]], str]] = {
 # --------------------------------------------------------------------------- #
 
 class IndexStore:
+    """Persistent per-output-directory index tracking the status of every source file.
+
+    Handles atomic reads and writes of `index.json` (temp-file + rename), an
+    exclusive `flock` on `.lock` to prevent concurrent runs, and the human-readable
+    `index.md` / `index.csv` summaries.  All public mutation methods are
+    thread-safe via an internal lock.
+    """
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.out_dir = cfg.output_dir
-        self.json_path = self.out_dir / "index.json"
-        self.lock_path = self.out_dir / ".lock"
-        self._lock_fh = None
-        self._save_lock = threading.Lock()
-        self.data: dict = {}
+        self.out_dir = cfg.output_dir           # OUTPUT_DIR passed on the CLI
+        self.json_path = self.out_dir / "index.json"  # machine-readable source of truth
+        self.lock_path = self.out_dir / ".lock"       # flock sentinel file
+        self._lock_fh = None                    # open file handle while the lock is held
+        self._save_lock = threading.Lock()      # guards concurrent in-process writes
+        self.data: dict = {}                    # in-memory copy of index.json
 
     # --- lock ----------------------------------------------------------- #
 
@@ -814,15 +856,23 @@ class IndexStore:
 # --------------------------------------------------------------------------- #
 
 class Reporter(threading.Thread):
+    """Daemon thread that prints a progress line every `cfg.progress_interval` seconds.
+
+    Tracks which files are actively transcribing, their current audio-second
+    position (parsed from backend stderr), and overall done/total counts.
+    Call `file_started` / `file_progress` / `file_done` from the worker threads;
+    the reporter reads them under a lock and formats a compact status line.
+    """
+
     def __init__(self, cfg: Config):
         super().__init__(daemon=True)
         self.cfg = cfg
-        self._lock = threading.Lock()
-        self._active: Dict[str, Tuple[float, Optional[float]]] = {}
-        self.total = 0
-        self.completed = 0
-        self.start_time = time.time()
-        self._stop = threading.Event()
+        self._lock = threading.Lock()                            # guards _active, completed
+        self._active: Dict[str, Tuple[float, Optional[float]]] = {}  # rel → (pos_s, dur_s)
+        self.total = 0                   # total files to process (set before starting)
+        self.completed = 0               # files finished so far
+        self.start_time = time.time()    # wall-clock start, used for elapsed + ETA
+        self._stop = threading.Event()   # set by stop() to end the reporter loop
 
     def set_total(self, n: int) -> None:
         """Set the total number of files to be processed, used for overall percentage."""
@@ -880,14 +930,21 @@ class Reporter(threading.Thread):
 # --------------------------------------------------------------------------- #
 
 class Runner:
+    """Orchestrates transcription of a single file: whole-file attempt → failure
+    detection → time-window split → per-window subprocess → per-format merge.
+
+    One Runner instance is shared across all worker threads; all public state is
+    either read-only after construction or guarded by IndexStore's internal lock.
+    """
+
     def __init__(self, cfg: Config, backend: Backend, store: IndexStore,
                  reporter: Reporter, stop_event: threading.Event):
         self.cfg = cfg
         self.backend = backend
         self.store = store
         self.reporter = reporter
-        self.stop_event = stop_event
-        self.ffprobe = shutil.which("ffprobe")
+        self.stop_event = stop_event       # set by SIGINT/SIGTERM to abort cleanly
+        self.ffprobe = shutil.which("ffprobe")  # None if not on PATH; disables duration probing
 
     def probe_duration(self, path: Path) -> Optional[float]:
         """Use ffprobe to get the audio duration in seconds; returns None if ffprobe is unavailable."""
@@ -1114,11 +1171,18 @@ def interactive_backend(default: str) -> str:
 
 
 class App:
+    """Top-level coordinator: discovers files, selects the backend, and drives the Runner.
+
+    Wires together Environment, IndexStore, Reporter, and Runner; handles
+    signal registration, parallel job pools, and the `--check-env` / `--dry-run`
+    short-circuit paths.
+    """
+
     def __init__(self, cfg: Config, backend_was_explicit: bool):
         self.cfg = cfg
-        self.backend_was_explicit = backend_was_explicit
+        self.backend_was_explicit = backend_was_explicit  # True when --backend was given on CLI
         self.env = Environment(cfg)
-        self.stop_event = threading.Event()
+        self.stop_event = threading.Event()  # set on SIGINT/SIGTERM to stop new work gracefully
 
     def _select_backend(self, store: IndexStore) -> str:
         """Resolve which backend to use: remembered in index > explicit flag > interactive prompt."""
@@ -1378,10 +1442,10 @@ def build_parser() -> argparse.ArgumentParser:
     # --- progress and control ---------------------------------------------- #
     ctrl = p.add_argument_group("Progress and control")
     ctrl.add_argument(
-        "--progress-interval", type=float, default=5.0, metavar="SECONDS",
+        "--progress-interval", type=float, default=30.0, metavar="SECONDS",
         help=(
             "How often (in seconds) to print a progress line showing files completed, "
-            "current file position, elapsed time, and estimated time remaining. (default: 5 s)"
+            "current file position, elapsed time, and estimated time remaining. (default: 30 s)"
         ),
     )
     ctrl.add_argument(
