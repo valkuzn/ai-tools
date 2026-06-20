@@ -71,10 +71,12 @@ _PCT_RE = re.compile(r"progress\s*=\s*(\d+)\s*%")
 
 
 def now_iso() -> str:
+    """Return the current local time as an ISO-8601 string with seconds precision."""
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def human_dur(seconds: Optional[float]) -> str:
+    """Format a duration in seconds as hh:mm:ss or mm:ss; returns '??:??' if unknown."""
     if seconds is None:
         return "??:??"
     seconds = int(seconds)
@@ -84,6 +86,7 @@ def human_dur(seconds: Optional[float]) -> str:
 
 
 def parse_ts(token: str) -> float:
+    """Parse a timestamp string (hh:mm:ss.sss or mm:ss.sss) into total seconds."""
     token = token.replace(",", ".")
     parts = [float(p) for p in token.split(":")]
     if len(parts) == 3:
@@ -107,6 +110,7 @@ def parse_progress_line(line: str, duration: Optional[float]) -> Optional[float]
 
 
 def sha256_file(path: Path, limit_bytes: int = 0) -> str:
+    """Return the SHA-256 hex digest of a file, optionally reading only the first limit_bytes."""
     h = hashlib.sha256()
     read = 0
     with path.open("rb") as fh:
@@ -119,6 +123,7 @@ def sha256_file(path: Path, limit_bytes: int = 0) -> str:
 
 
 def log(msg: str, level: str = "info", cfg_level: str = "info") -> None:
+    """Print msg if level is at or below the configured verbosity threshold."""
     order = {"quiet": 0, "info": 1, "debug": 2}
     if order.get(level, 1) <= order.get(cfg_level, 1):
         prefix = {"debug": "[debug] "}.get(level, "")
@@ -155,6 +160,7 @@ class Config:
     home: Path = DEFAULT_HOME
 
     def public_dict(self) -> dict:
+        """Return the subset of config fields that are persisted in index.json."""
         return {
             "backend": self.backend,
             "model": self.model,
@@ -179,13 +185,16 @@ class Environment:
 
     @property
     def venv_python(self) -> Path:
+        """Path to the Python interpreter inside the managed virtualenv."""
         return self.venv_dir / "bin" / "python"
 
     @property
     def venv_bin(self) -> Path:
+        """Path to the bin/ directory of the managed virtualenv."""
         return self.venv_dir / "bin"
 
     def ensure_venv(self) -> None:
+        """Create the managed virtualenv if it doesn't exist yet, then upgrade pip."""
         if self.venv_python.exists():
             return
         self.home.mkdir(parents=True, exist_ok=True)
@@ -194,19 +203,23 @@ class Environment:
         self._run([str(self.venv_python), "-m", "pip", "install", "--upgrade", "pip", "wheel"])
 
     def pip_install(self, *pkgs: str) -> None:
+        """Install or upgrade one or more pip packages into the managed virtualenv."""
         self.ensure_venv()
         log(f"Installing into venv: {' '.join(pkgs)} ...", cfg_level=self.cfg.log_level)
         self._run([str(self.venv_python), "-m", "pip", "install", "--upgrade", *pkgs])
 
     def _run(self, cmd: List[str]) -> None:
+        """Run a command and raise RuntimeError if it exits with a non-zero code."""
         proc = subprocess.run(cmd)
         if proc.returncode != 0:
             raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}")
 
     def find_ffmpeg(self) -> Tuple[Optional[str], Optional[str]]:
+        """Return (ffmpeg_path, ffprobe_path) from PATH, or None for each that's missing."""
         return shutil.which("ffmpeg"), shutil.which("ffprobe")
 
     def ensure_ffmpeg(self) -> None:
+        """Verify ffmpeg and ffprobe are on PATH; optionally install them, or raise."""
         ffmpeg, ffprobe = self.find_ffmpeg()
         if ffmpeg and ffprobe:
             return
@@ -222,6 +235,7 @@ class Environment:
         )
 
     def _system_install_hint(self, pkg: str) -> Optional[List[str]]:
+        """Return the argv to install pkg via the detected system package manager, or None."""
         if shutil.which("brew"):
             return ["brew", "install", pkg]
         if shutil.which("apt-get"):
@@ -244,6 +258,7 @@ class RunResult:
 
     @property
     def ok(self) -> bool:
+        """True when the process exited with code 0 and was not killed by the stall watchdog."""
         return self.returncode == 0 and not self.timed_out
 
 
@@ -342,6 +357,7 @@ def register_backend(cls: type) -> type:
 
 
 def ext_for(fmt: str) -> str:
+    """Return the file extension (with leading dot) for a transcript format name."""
     return "." + fmt
 
 
@@ -376,6 +392,7 @@ class Backend:
         return p if p.exists() else None
 
     def is_installed(self) -> bool:
+        """Return True if the backend CLI can be located (PATH or managed venv)."""
         return self.cli_path() is not None
 
     def install(self) -> None:
@@ -422,6 +439,7 @@ class _PipWhisperBackend(Backend):
     """Shared behaviour for openai-whisper and whisper-ctranslate2 (drop-in CLI)."""
 
     def build_cmd(self, input_path, tmp_out, stem, cfg, window):
+        """Build the whisper/whisper-ctranslate2 CLI command, adding --clip_timestamps for windowed passes."""
         cmd = [
             str(self.cli_path()),
             str(input_path),
@@ -460,12 +478,15 @@ class WhisperCppBackend(Backend):
 
     @property
     def repo_dir(self) -> Path:
+        """Local clone of the whisper.cpp repository."""
         return self.env.home / "whisper.cpp"
 
     def model_bin(self, model: str) -> Path:
+        """Path to the ggml model weights file for the given model name."""
         return self.repo_dir / "models" / f"ggml-{model}.bin"
 
     def _binary_candidates(self) -> List[Path]:
+        """Ordered list of paths where the whisper.cpp binary may have been built."""
         return [
             self.repo_dir / "build" / "bin" / "whisper-cli",
             self.repo_dir / "build" / "bin" / "main",
@@ -481,9 +502,11 @@ class WhisperCppBackend(Backend):
         return None
 
     def is_installed(self) -> bool:
+        """Return True only when both the binary and the requested model weights exist."""
         return self.cli_path() is not None and self.model_bin(self.env.cfg.model).exists()
 
     def install(self) -> None:
+        """Clone whisper.cpp, build the binary with cmake/make, and download the model weights."""
         if not shutil.which("git"):
             raise RuntimeError("git is required to build whisper.cpp")
         self.env.home.mkdir(parents=True, exist_ok=True)
@@ -516,6 +539,7 @@ class WhisperCppBackend(Backend):
         return wav
 
     def build_cmd(self, input_path, tmp_out, stem, cfg, window):
+        """Build the whisper.cpp CLI command, using -ot/-d for windowed passes (milliseconds)."""
         cmd = [
             str(self.cli_path()),
             "-m", str(self.model_bin(cfg.model)),
@@ -533,6 +557,7 @@ class WhisperCppBackend(Backend):
 
 
 def make_backend(key: str, env: Environment) -> Backend:
+    """Instantiate a registered backend by key; raises RuntimeError if the key is unknown."""
     if key not in _BACKEND_REGISTRY:
         raise RuntimeError(
             f"Unknown backend '{key}'. Available: {', '.join(_BACKEND_REGISTRY)}. "
@@ -546,18 +571,22 @@ def make_backend(key: str, env: Environment) -> Backend:
 # --------------------------------------------------------------------------- #
 
 def _read(p: Path) -> str:
+    """Read a file as UTF-8 text, replacing undecodable bytes rather than raising."""
     return p.read_text(encoding="utf-8", errors="replace")
 
 
 def _split_blocks(text: str) -> List[str]:
+    """Split text into non-empty paragraph blocks separated by blank lines."""
     return [b for b in re.split(r"\n\s*\n", text.strip()) if b.strip()]
 
 
 def merge_txt(paths: List[Path]) -> str:
+    """Concatenate plain-text transcript files from multiple windows into one."""
     return "\n".join(_read(p).strip() for p in paths if p.exists()).strip() + "\n"
 
 
 def merge_srt(paths: List[Path]) -> str:
+    """Merge SRT subtitle files from multiple windows, stripping per-file cue numbers and renumbering."""
     cues = []
     for p in paths:
         if not p.exists():
@@ -573,6 +602,7 @@ def merge_srt(paths: List[Path]) -> str:
 
 
 def merge_vtt(paths: List[Path]) -> str:
+    """Merge WebVTT files from multiple windows into one file with a single WEBVTT header."""
     cues = []
     for p in paths:
         if not p.exists():
@@ -584,6 +614,7 @@ def merge_vtt(paths: List[Path]) -> str:
 
 
 def merge_tsv(paths: List[Path]) -> str:
+    """Merge TSV transcript files, keeping one header row and concatenating data rows."""
     rows = ["start\tend\ttext"]
     for p in paths:
         if not p.exists():
@@ -597,6 +628,7 @@ def merge_tsv(paths: List[Path]) -> str:
 
 
 def merge_json(paths: List[Path]) -> str:
+    """Merge Whisper JSON outputs, concatenating segment arrays and joining text fields."""
     segments: List[dict] = []
     texts: List[str] = []
     language = None
@@ -640,6 +672,7 @@ class IndexStore:
     # --- lock ----------------------------------------------------------- #
 
     def acquire_lock(self) -> None:
+        """Acquire an exclusive flock on OUTPUT_DIR/.lock to prevent concurrent runs."""
         import fcntl
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh = open(self.lock_path, "w")
@@ -654,6 +687,7 @@ class IndexStore:
         self._lock_fh.flush()
 
     def release_lock(self) -> None:
+        """Release the flock and close the lock file handle."""
         if self._lock_fh:
             try:
                 self._lock_fh.close()
@@ -663,6 +697,7 @@ class IndexStore:
     # --- load / save ---------------------------------------------------- #
 
     def load(self) -> None:
+        """Load index.json from disk, or initialise an empty index if the file doesn't exist yet."""
         if self.json_path.exists():
             self.data = json.loads(_read(self.json_path))
         else:
@@ -677,6 +712,7 @@ class IndexStore:
         self.data["config"] = self.cfg.public_dict()
 
     def save(self) -> None:
+        """Atomically write index.json via a temp file, then regenerate index.md and index.csv."""
         with self._save_lock:
             self.data["updated_at"] = now_iso()
             self._recompute_overall()
@@ -686,6 +722,7 @@ class IndexStore:
             self._write_human()
 
     def _recompute_overall(self) -> None:
+        """Recalculate the overall summary block (counts per status, total audio seconds done)."""
         files = self.data["files"]
         counts: Dict[str, int] = {
             "total": len(files), "done": 0, "partial": 0,
@@ -703,6 +740,7 @@ class IndexStore:
         ov["last_run"] = now_iso()
 
     def _write_human(self) -> None:
+        """Write the human-readable index.md Markdown table and index.csv spreadsheet."""
         ov = self.data.get("overall", {})
         md = [
             "# Transcription index",
@@ -743,9 +781,11 @@ class IndexStore:
     # --- entries -------------------------------------------------------- #
 
     def entry(self, rel: str) -> dict:
+        """Return the index entry for a relative path, creating a pending stub if absent."""
         return self.data["files"].setdefault(rel, {"status": "pending", "attempts": []})
 
     def needs_processing(self, rel: str, src_meta: dict) -> bool:
+        """Return True if the file should be transcribed: new, changed, failed/partial with retry, or missing outputs."""
         e = self.data["files"].get(rel)
         if e is None:
             return True
@@ -785,30 +825,37 @@ class Reporter(threading.Thread):
         self._stop = threading.Event()
 
     def set_total(self, n: int) -> None:
+        """Set the total number of files to be processed, used for overall percentage."""
         self.total = n
 
     def file_started(self, rel: str, duration: Optional[float]) -> None:
+        """Register that a file has started transcribing, recording its total duration."""
         with self._lock:
             self._active[rel] = (0.0, duration)
 
     def file_progress(self, rel: str, pos: float) -> None:
+        """Update the current audio-second position for an in-progress file."""
         with self._lock:
             dur = self._active.get(rel, (0.0, None))[1]
             self._active[rel] = (pos, dur)
 
     def file_done(self, rel: str) -> None:
+        """Mark a file as finished, removing it from the active set and incrementing the counter."""
         with self._lock:
             self._active.pop(rel, None)
             self.completed += 1
 
     def stop(self) -> None:
+        """Signal the reporter thread to exit after its current sleep interval."""
         self._stop.set()
 
     def run(self) -> None:
+        """Thread entry point: print a progress line every progress_interval seconds."""
         while not self._stop.wait(self.cfg.progress_interval):
             self._print()
 
     def _print(self) -> None:
+        """Print a one-line status: files done/total, active file progress, elapsed, and ETA."""
         with self._lock:
             active = dict(self._active)
             completed, total = self.completed, self.total
@@ -843,6 +890,7 @@ class Runner:
         self.ffprobe = shutil.which("ffprobe")
 
     def probe_duration(self, path: Path) -> Optional[float]:
+        """Use ffprobe to get the audio duration in seconds; returns None if ffprobe is unavailable."""
         if not self.ffprobe:
             return None
         try:
@@ -856,6 +904,7 @@ class Runner:
             return None
 
     def _final_paths(self, src: Path, stem: str) -> Dict[str, Path]:
+        """Return the destination path for each output format, mirroring the input directory tree."""
         rel_parent = src.relative_to(self.cfg.input_dir).parent
         base = self.cfg.output_dir / rel_parent
         return {fmt: base / f"{stem}{ext_for(fmt)}" for fmt in self.cfg.formats}
@@ -863,6 +912,10 @@ class Runner:
     def _run_one(self, src_for_backend: Path, stem: str, tmp_out: Path,
                  duration: Optional[float], rel: str,
                  window: Optional[Tuple[float, float]], log_path: Path) -> RunResult:
+        """Run the backend for one pass (whole-file or a single window) and return the result.
+
+        Treats exit-0 with no output files produced as a failure (returncode 99).
+        """
         tmp_out.mkdir(parents=True, exist_ok=True)
         cmd = self.backend.build_cmd(src_for_backend, tmp_out, stem, self.cfg, window)
 
@@ -880,6 +933,7 @@ class Runner:
         return res
 
     def transcribe(self, src: Path, rel: str, src_meta: dict) -> None:
+        """Transcribe one audio file: try whole-file passes first, then fall back to interval-split recovery."""
         stem = src.stem
         entry = self.store.entry(rel)
         entry.update({
@@ -926,6 +980,7 @@ class Runner:
             self._split_recover(entry, rel, backend_src, stem, tmp, duration, t0)
 
     def _split_recover(self, entry, rel, backend_src, stem, tmp, duration, t0) -> None:
+        """Slice the file into time windows, run each in isolation, adaptively halve failures, then merge."""
         log(f"  whole-file failed; recovering via {self.cfg.interval:.0f}s windows",
             cfg_level=self.cfg.log_level)
         windows: Deque[Tuple[float, float]] = deque()
@@ -970,6 +1025,7 @@ class Runner:
     # --- finalize helpers ---------------------------------------------- #
 
     def _finalize(self, entry, rel, src_out: Path, stem, t0, partial: bool) -> None:
+        """Atomically move successful whole-file outputs to their final destination paths."""
         finals = self._final_paths(self.cfg.input_dir / rel, stem)
         outputs = []
         for fmt, dest in finals.items():
@@ -981,6 +1037,7 @@ class Runner:
         self._succeed(entry, rel, outputs, t0, partial)
 
     def _merge_finalize(self, entry, rel, good, stem, t0, partial: bool) -> None:
+        """Merge per-window output files into final transcripts using the format-specific mergers."""
         finals = self._final_paths(self.cfg.input_dir / rel, stem)
         outputs = []
         for fmt, dest in finals.items():
@@ -992,6 +1049,7 @@ class Runner:
         self._succeed(entry, rel, outputs, t0, partial)
 
     def _succeed(self, entry, rel, outputs, t0, partial: bool) -> None:
+        """Record a successful (or partial) transcription in the index and notify the reporter."""
         entry.update({
             "status": "partial" if partial else "done",
             "outputs": outputs, "ended_at": now_iso(),
@@ -1003,6 +1061,7 @@ class Runner:
         log(f"  {label}: {rel} -> {len(outputs)} file(s)", cfg_level=self.cfg.log_level)
 
     def _fail(self, entry, rel, msg, t0) -> None:
+        """Record a failed transcription with an error message and update the index."""
         entry.update({
             "status": "failed", "error": msg, "ended_at": now_iso(),
             "duration_s": round(time.time() - t0, 1),
@@ -1017,17 +1076,20 @@ class Runner:
 # --------------------------------------------------------------------------- #
 
 def discover_files(cfg: Config) -> List[Path]:
+    """Walk the input directory and return all audio files matching the configured extensions."""
     exts = {("." + e.lower().lstrip(".")) for e in cfg.extensions}
     it = cfg.input_dir.rglob("*") if cfg.recursive else cfg.input_dir.glob("*")
     return sorted(p for p in it if p.is_file() and p.suffix.lower() in exts)
 
 
 def src_meta_for(path: Path) -> dict:
+    """Return a dict of size and mtime for a source file, used to detect changes between runs."""
     st = path.stat()
     return {"relpath": None, "bytes": st.st_size, "mtime": int(st.st_mtime)}
 
 
 def interactive_backend(default: str) -> str:
+    """Prompt the user to choose a backend from the registry; returns the default on empty input."""
     keys = list(_BACKEND_REGISTRY.keys())
     labels = {
         "openai": "openai-whisper  (pip, original, heaviest)",
@@ -1059,6 +1121,7 @@ class App:
         self.stop_event = threading.Event()
 
     def _select_backend(self, store: IndexStore) -> str:
+        """Resolve which backend to use: remembered in index > explicit flag > interactive prompt."""
         remembered = store.data.get("config", {}).get("backend")
         if not self.backend_was_explicit and remembered in _BACKEND_REGISTRY:
             return remembered
@@ -1067,6 +1130,7 @@ class App:
         return self.cfg.backend
 
     def run(self) -> int:
+        """Main entry point: discover files, install backend if needed, transcribe, return exit code."""
         if not self.cfg.input_dir.is_dir():
             print(f"error: input dir not found: {self.cfg.input_dir}", file=sys.stderr)
             return 2
@@ -1150,6 +1214,7 @@ class App:
             store.release_lock()
 
     def _run_parallel(self, runner: Runner, todo) -> None:
+        """Submit all pending files to a thread pool and wait for all to complete."""
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=self.cfg.jobs) as ex:
             futs = [
@@ -1166,6 +1231,7 @@ class App:
 # --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
+    """Construct and return the ArgumentParser with all supported flags."""
     backend_choices = list(_BACKEND_REGISTRY.keys())
     p = argparse.ArgumentParser(
         prog="transcribe",
@@ -1223,6 +1289,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: List[str]) -> Tuple[Config, bool, bool]:
+    """Parse argv into a Config, a flag indicating whether --backend was explicit, and --check-env."""
     args = build_parser().parse_args(argv)
     formats = [f.strip() for f in args.formats.split(",") if f.strip()]
     bad = [f for f in formats if f not in ALL_FORMATS]
@@ -1256,6 +1323,7 @@ def parse_args(argv: List[str]) -> Tuple[Config, bool, bool]:
 
 
 def check_env(cfg: Config) -> int:
+    """Print environment status (venv, ffmpeg, each registered backend) and return 0 if usable."""
     env = Environment(cfg)
     ffmpeg, ffprobe = env.find_ffmpeg()
     print(f"home:             {cfg.home}")
@@ -1280,6 +1348,7 @@ def check_env(cfg: Config) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """CLI entry point: parse args, run check-env or App, and return an exit code."""
     cfg, backend_explicit, do_check = parse_args(argv if argv is not None else sys.argv[1:])
     if do_check:
         return check_env(cfg)
