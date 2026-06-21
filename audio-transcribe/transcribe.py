@@ -255,6 +255,7 @@ class Environment:
 
     def _run(self, cmd: List[str]) -> None:
         """Run a command and raise RuntimeError if it exits with a non-zero code."""
+        log(f"$ {' '.join(cmd)}", cfg_level=self.cfg.log_level)
         proc = subprocess.run(cmd)
         if proc.returncode != 0:
             raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}")
@@ -582,13 +583,17 @@ class WhisperCppBackend(Backend):
                 self.env._run(["cmake", "--build", str(self.repo_dir / "build"),
                                 "--config", "Release", "-j"])
             elif shutil.which("make"):
-                subprocess.run(["make", "-j"], cwd=self.repo_dir, check=True)
+                cmd_make = ["make", "-j"]
+                log(f"$ {' '.join(cmd_make)}  (cwd: {self.repo_dir})", cfg_level=self.env.cfg.log_level)
+                subprocess.run(cmd_make, cwd=self.repo_dir, check=True)
             else:
                 raise RuntimeError("Need cmake or make to build whisper.cpp")
         model = self.env.cfg.model
         if not self.model_bin(model).exists():
             script = self.repo_dir / "models" / "download-ggml-model.sh"
-            subprocess.run(["bash", str(script), model], cwd=self.repo_dir, check=True)
+            cmd_dl = ["bash", str(script), model]
+            log(f"$ {' '.join(cmd_dl)}  (cwd: {self.repo_dir})", cfg_level=self.env.cfg.log_level)
+            subprocess.run(cmd_dl, cwd=self.repo_dir, check=True)
         if self.cli_path() is None:
             raise RuntimeError("whisper.cpp build did not produce a usable binary")
 
@@ -596,10 +601,9 @@ class WhisperCppBackend(Backend):
         """whisper.cpp requires 16 kHz mono WAV; convert once."""
         wav = tmp_dir / (src.stem + ".16k.wav")
         if not wav.exists():
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", str(src), "-ar", "16000", "-ac", "1", str(wav)],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            cmd = ["ffmpeg", "-y", "-i", str(src), "-ar", "16000", "-ac", "1", str(wav)]
+            log(f"$ {' '.join(cmd)}", cfg_level=self.env.cfg.log_level)
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return wav
 
     def build_cmd(self, input_path, tmp_out, stem, cfg, window):
@@ -987,11 +991,10 @@ class Runner:
         if not self.ffprobe:
             return None
         try:
-            out = subprocess.run(
-                [self.ffprobe, "-v", "error", "-show_entries", "format=duration",
-                 "-of", "default=nokey=1:noprint_wrappers=1", str(path)],
-                capture_output=True, text=True, timeout=60,
-            )
+            cmd = [self.ffprobe, "-v", "error", "-show_entries", "format=duration",
+                   "-of", "default=nokey=1:noprint_wrappers=1", str(path)]
+            log(f"$ {' '.join(cmd)}", level="debug", cfg_level=self.cfg.log_level)
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             return float(out.stdout.strip())
         except (ValueError, subprocess.SubprocessError):
             return None
