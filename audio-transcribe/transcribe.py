@@ -325,6 +325,7 @@ def run_process(
     last_activity = [time.time()]
     timed_out = [False]
 
+    print(f"$ {' '.join(cmd)}", flush=True)
     with log_path.open("w", encoding="utf-8", errors="replace") as logf:
         proc = subprocess.Popen(
             cmd,
