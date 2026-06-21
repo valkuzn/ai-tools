@@ -1234,6 +1234,30 @@ class App:
         self.env = Environment(cfg)
         self.stop_event = threading.Event()  # set on SIGINT/SIGTERM to stop new work gracefully
 
+    def _log_run_header(self) -> None:
+        """Print a startup summary of all directories and active parameters."""
+        cfg = self.cfg
+        sd = cfg.effective_state_dir
+        lines = [
+            f"Run started {now_iso()}",
+            f"  input dir:    {cfg.input_dir}",
+            f"  output dir:   {cfg.output_dir}",
+            f"  state dir:    {sd}",
+            f"    index:      {sd / 'index'}",
+            f"    logs:       {sd / 'logs'}",
+            f"    auxiliaries:{sd / 'auxiliaries'}",
+            f"  backend:      {cfg.backend}",
+            f"  model:        {cfg.model}",
+        ]
+        if cfg.language != "auto":
+            lines.append(f"  language:     {cfg.language}")
+        lines.append(f"  formats:      {', '.join(cfg.formats)}")
+        if cfg.device != "auto":
+            lines.append(f"  device:       {cfg.device}")
+        if cfg.jobs > 1:
+            lines.append(f"  parallel jobs:{cfg.jobs}")
+        log("\n".join(lines), cfg_level=cfg.log_level)
+
     def _select_backend(self, store: IndexStore) -> str:
         """Resolve which backend to use: remembered in index > explicit flag > interactive prompt."""
         remembered = store.data.get("config", {}).get("backend")
@@ -1266,6 +1290,8 @@ class App:
             self.cfg.backend = self._select_backend(store)
             store.data["config"] = self.cfg.public_dict()
 
+            self._log_run_header()
+
             files = discover_files(self.cfg)
             todo: List[Tuple[Path, str, dict]] = []
             for f in files:
@@ -1276,8 +1302,7 @@ class App:
                     todo.append((f, rel, meta))
 
             log(
-                f"Backend: {self.cfg.backend} | model: {self.cfg.model} | "
-                f"discovered {len(files)} audio file(s), {len(todo)} to process.",
+                f"Discovered {len(files)} audio file(s), {len(todo)} to process.",
                 cfg_level=self.cfg.log_level,
             )
 
