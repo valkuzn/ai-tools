@@ -132,6 +132,16 @@ def log(msg: str, level: str = "info", cfg_level: str = "info") -> None:
         print(f"{prefix}{msg}", flush=True)
 
 
+def _makedirs(path: Path, description: str, cfg_level: str = "info") -> None:
+    """Create path and all parents; log the action and raise a clear RuntimeError on failure."""
+    if not path.exists():
+        log(f"  creating {description}: {path}", cfg_level=cfg_level)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot create {description} directory {path}: {exc}") from exc
+
+
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
@@ -177,7 +187,13 @@ class Config:
     log_level: str = "info"         # verbosity: quiet / info / debug
 
     # --- paths -------------------------------------------------------------- #
-    home: Path = DEFAULT_HOME       # root dir for the managed venv and model files
+    home: Path = DEFAULT_HOME                # root dir for the managed venv and model files
+    state_dir: Optional[Path] = None         # None → INPUT_DIR/transcription_state/
+
+    @property
+    def effective_state_dir(self) -> Path:
+        """Resolve the actual state directory: explicit --state-dir or INPUT_DIR/transcription_state/."""
+        return self.state_dir if self.state_dir is not None else self.input_dir / "transcription_state"
 
     def public_dict(self) -> dict:
         """Return the subset of config fields that are persisted in index.json."""
@@ -190,6 +206,7 @@ class Config:
             "interval": self.interval,
             "min_interval": self.min_interval,
             "timeout": self.timeout,
+            "state_dir": str(self.effective_state_dir),
         }
 
 
@@ -716,25 +733,27 @@ class IndexStore:
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.out_dir = cfg.output_dir           # OUTPUT_DIR passed on the CLI
-        self.json_path = self.out_dir / "index.json"  # machine-readable source of truth
-        self.lock_path = self.out_dir / ".lock"       # flock sentinel file
-        self._lock_fh = None                    # open file handle while the lock is held
-        self._save_lock = threading.Lock()      # guards concurrent in-process writes
-        self.data: dict = {}                    # in-memory copy of index.json
+        self.out_dir = cfg.output_dir                      # OUTPUT_DIR: where .txt files go
+        self.state_dir = cfg.effective_state_dir           # root of all internal state
+        self.index_dir = self.state_dir / "index"          # index.json, index.md, index.csv
+        self.json_path = self.index_dir / "index.json"     # machine-readable source of truth
+        self.lock_path = self.state_dir / ".lock"          # flock sentinel file
+        self._lock_fh = None                               # open file handle while lock is held
+        self._save_lock = threading.Lock()                 # guards concurrent in-process writes
+        self.data: dict = {}                               # in-memory copy of index.json
 
     # --- lock ----------------------------------------------------------- #
 
     def acquire_lock(self) -> None:
-        """Acquire an exclusive flock on OUTPUT_DIR/.lock to prevent concurrent runs."""
+        """Acquire an exclusive flock on STATE_DIR/.lock to prevent concurrent runs."""
         import fcntl
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh = open(self.lock_path, "w")
         try:
             fcntl.flock(self._lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise RuntimeError(
-                f"Another instance holds the lock on {self.out_dir}. "
+                f"Another instance holds the lock on {self.state_dir}. "
                 "Wait for it to finish or remove .lock if stale."
             )
         self._lock_fh.write(f"{os.getpid()} {now_iso()}\n")
@@ -770,6 +789,7 @@ class IndexStore:
         with self._save_lock:
             self.data["updated_at"] = now_iso()
             self._recompute_overall()
+            self.index_dir.mkdir(parents=True, exist_ok=True)
             tmp = self.json_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, self.json_path)
@@ -817,9 +837,9 @@ class IndexStore:
                 f"{human_dur(e.get('source', {}).get('duration_s'))} | "
                 f"{e.get('ended_at') or ''} |"
             )
-        (self.out_dir / "index.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+        (self.index_dir / "index.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
-        with (self.out_dir / "index.csv").open("w", newline="", encoding="utf-8") as fh:
+        with (self.index_dir / "index.csv").open("w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(["source", "status", "backend", "model", "duration_s",
                         "outputs", "started_at", "ended_at", "attempts"])
@@ -827,7 +847,7 @@ class IndexStore:
                 w.writerow([
                     rel, e.get("status"), e.get("backend"), e.get("model"),
                     e.get("source", {}).get("duration_s"),
-                    ";".join(e.get("outputs", [])),
+                    ";".join(Path(p).name for p in e.get("outputs", [])),
                     e.get("started_at"), e.get("ended_at"),
                     len(e.get("attempts", [])),
                 ])
@@ -857,8 +877,11 @@ class IndexStore:
             or int(rec.get("mtime", -1)) != src_meta["mtime"]
         ):
             return True
-        for out_rel in e.get("outputs", []):
-            if not (self.out_dir / out_rel).exists():
+        for out_path in e.get("outputs", []):
+            p = Path(out_path)
+            if not p.is_absolute():
+                p = self.out_dir / p  # legacy index: paths were relative to output_dir
+            if not p.exists():
                 return True
         return False
 
@@ -973,10 +996,18 @@ class Runner:
             return None
 
     def _final_paths(self, src: Path, stem: str) -> Dict[str, Path]:
-        """Return the destination path for each output format, mirroring the input directory tree."""
+        """Return the destination path for each output format, mirroring the input directory tree.
+
+        .txt files go to OUTPUT_DIR; all other formats (srt, vtt, json, tsv) go to
+        STATE_DIR/auxiliaries/ so the output directory contains only plain-text transcripts.
+        """
         rel_parent = src.relative_to(self.cfg.input_dir).parent
-        base = self.cfg.output_dir / rel_parent
-        return {fmt: base / f"{stem}{ext_for(fmt)}" for fmt in self.cfg.formats}
+        txt_base = self.cfg.output_dir / rel_parent
+        aux_base = self.cfg.effective_state_dir / "auxiliaries" / rel_parent
+        return {
+            fmt: (txt_base if fmt == "txt" else aux_base) / f"{stem}{ext_for(fmt)}"
+            for fmt in self.cfg.formats
+        }
 
     def _run_one(self, src_for_backend: Path, stem: str, tmp_out: Path,
                  duration: Optional[float], rel: str,
@@ -1031,7 +1062,7 @@ class Runner:
                     self._reset_pending(entry, rel)
                     return
                 whole_out = tmp / f"whole_{n}"
-                logp = self.cfg.output_dir / "logs" / f"{stem}.whole{n}.log"
+                logp = self.cfg.effective_state_dir / "logs" / f"{stem}.whole{n}.log"
                 res = self._run_one(backend_src, stem, whole_out, duration, rel, None, logp)
                 entry["attempts"].append({
                     "n": n, "mode": "whole", "exit": res.returncode,
@@ -1067,7 +1098,7 @@ class Runner:
             w = windows.popleft()
             wi += 1
             wout = tmp / f"win_{wi}"
-            logp = self.cfg.output_dir / "logs" / f"{stem}.win{wi}.log"
+            logp = self.cfg.effective_state_dir / "logs" / f"{stem}.win{wi}.log"
             res = self._run_one(backend_src, stem, wout, duration, rel, w, logp)
             if res.ok:
                 completed.append((w, wout, True))
@@ -1100,9 +1131,9 @@ class Runner:
         for fmt, dest in finals.items():
             src = self.backend.produced_path(src_out, stem, fmt)
             if src.exists():
-                dest.parent.mkdir(parents=True, exist_ok=True)
+                _makedirs(dest.parent, f"output ({fmt})", self.cfg.log_level)
                 os.replace(src, dest)
-                outputs.append(str(dest.relative_to(self.cfg.output_dir)))
+                outputs.append(str(dest))
         self._succeed(entry, rel, outputs, t0, partial)
 
     def _merge_finalize(self, entry, rel, good, stem, t0, partial: bool) -> None:
@@ -1112,9 +1143,9 @@ class Runner:
         for fmt, dest in finals.items():
             parts = [self.backend.produced_path(out, stem, fmt) for (_, out, _) in good]
             merged = MERGERS[fmt]([p for p in parts if p.exists()])
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            _makedirs(dest.parent, f"output ({fmt})", self.cfg.log_level)
             dest.write_text(merged, encoding="utf-8")
-            outputs.append(str(dest.relative_to(self.cfg.output_dir)))
+            outputs.append(str(dest))
         self._succeed(entry, rel, outputs, t0, partial)
 
     def _succeed(self, entry, rel, outputs, t0, partial: bool) -> None:
@@ -1217,7 +1248,16 @@ class App:
         if not self.cfg.input_dir.is_dir():
             print(f"error: input dir not found: {self.cfg.input_dir}", file=sys.stderr)
             return 2
-        self.cfg.output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            _makedirs(self.cfg.output_dir, "output dir", self.cfg.log_level)
+            sd = self.cfg.effective_state_dir
+            _makedirs(sd, "state dir", self.cfg.log_level)
+            _makedirs(sd / "index", "state/index", self.cfg.log_level)
+            _makedirs(sd / "logs", "state/logs", self.cfg.log_level)
+            _makedirs(sd / "auxiliaries", "state/auxiliaries", self.cfg.log_level)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
         store = IndexStore(self.cfg)
         store.acquire_lock()
@@ -1336,8 +1376,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "output_dir", type=Path,
         help=(
-            "Directory where transcripts and the index file will be written. "
-            "The directory structure of INPUT_DIR is mirrored here."
+            "Directory where final plain-text (.txt) transcripts are written, "
+            "mirroring the INPUT_DIR tree. Other formats (srt, vtt, json, tsv) "
+            "go to STATE_DIR/auxiliaries/."
         ),
     )
 
@@ -1511,6 +1552,14 @@ def build_parser() -> argparse.ArgumentParser:
     # --- paths ------------------------------------------------------------- #
     paths = p.add_argument_group("Paths")
     paths.add_argument(
+        "--state-dir", type=Path, default=None, metavar="DIR", dest="state_dir",
+        help=(
+            "Directory for all internal state: index/ (index.json, index.md, index.csv), "
+            "logs/, and auxiliaries/ (srt, vtt, json, tsv transcripts). "
+            "Defaults to INPUT_DIR/transcription_state/."
+        ),
+    )
+    paths.add_argument(
         "--home", type=Path, default=DEFAULT_HOME, metavar="DIR",
         help=(
             "Directory used to store the managed Python virtualenv and downloaded model "
@@ -1560,6 +1609,7 @@ def parse_args(argv: List[str]) -> Tuple[Config, bool, bool]:
         auto_install_system=args.auto_install_system,
         log_level=args.log_level,
         home=args.home.expanduser().resolve(),
+        state_dir=args.state_dir.expanduser().resolve() if args.state_dir else None,
     )
     return cfg, (args.backend is not None), args.check_env
 
