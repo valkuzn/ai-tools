@@ -1028,7 +1028,7 @@ class Runner:
             # ---- whole-file attempts ---- #
             for n in range(1, self.cfg.max_attempts + 1):
                 if self.stop_event.is_set():
-                    self._fail(entry, rel, "interrupted", t0)
+                    self._reset_pending(entry, rel)
                     return
                 whole_out = tmp / f"whole_{n}"
                 logp = self.cfg.output_dir / "logs" / f"{stem}.whole{n}.log"
@@ -1062,7 +1062,7 @@ class Runner:
         wi = 0
         while windows:
             if self.stop_event.is_set():
-                self._fail(entry, rel, "interrupted during split", t0)
+                self._reset_pending(entry, rel)
                 return
             w = windows.popleft()
             wi += 1
@@ -1138,6 +1138,13 @@ class Runner:
         self.store.save()
         self.reporter.file_done(rel)
         log(f"  FAILED: {rel} ({msg})", cfg_level=self.cfg.log_level)
+
+    def _reset_pending(self, entry, rel) -> None:
+        """Reset a file to pending after a user interrupt so the next run picks it up automatically."""
+        entry["status"] = "pending"
+        self.store.save()
+        self.reporter.file_done(rel)
+        log(f"  interrupted (will retry on next run): {rel}", cfg_level=self.cfg.log_level)
 
 
 # --------------------------------------------------------------------------- #
