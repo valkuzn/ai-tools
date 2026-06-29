@@ -60,7 +60,7 @@ DEFAULT_EXTS = [
     "mp4", "mkv", "mov", "webm",
 ]
 ALL_FORMATS = ["txt", "srt", "vtt", "json", "tsv"]
-DEFAULT_FORMATS = ["txt", "srt", "json"]
+DEFAULT_FORMATS = ["txt"]
 
 WHISPERCPP_REPO = "https://github.com/ggerganov/whisper.cpp"
 
@@ -1000,18 +1000,10 @@ class Runner:
             return None
 
     def _final_paths(self, src: Path, stem: str) -> Dict[str, Path]:
-        """Return the destination path for each output format, mirroring the input directory tree.
-
-        .txt files go to OUTPUT_DIR; all other formats (srt, vtt, json, tsv) go to
-        STATE_DIR/auxiliaries/ so the output directory contains only plain-text transcripts.
-        """
+        """Return the destination path for each output format, mirroring the input directory tree."""
         rel_parent = src.relative_to(self.cfg.input_dir).parent
-        txt_base = self.cfg.output_dir / rel_parent
-        aux_base = self.cfg.effective_state_dir / "auxiliaries" / rel_parent
-        return {
-            fmt: (txt_base if fmt == "txt" else aux_base) / f"{stem}{ext_for(fmt)}"
-            for fmt in self.cfg.formats
-        }
+        base = self.cfg.output_dir / rel_parent
+        return {fmt: base / f"{stem}{ext_for(fmt)}" for fmt in self.cfg.formats}
 
     def _run_one(self, src_for_backend: Path, stem: str, tmp_out: Path,
                  duration: Optional[float], rel: str,
@@ -1282,7 +1274,6 @@ class App:
             _makedirs(sd, "state dir", self.cfg.log_level)
             _makedirs(sd / "index", "state/index", self.cfg.log_level)
             _makedirs(sd / "logs", "state/logs", self.cfg.log_level)
-            _makedirs(sd / "auxiliaries", "state/auxiliaries", self.cfg.log_level)
         except RuntimeError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -1405,9 +1396,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "output_dir", type=Path,
         help=(
-            "Directory where final plain-text (.txt) transcripts are written, "
-            "mirroring the INPUT_DIR tree. Other formats (srt, vtt, json, tsv) "
-            "go to STATE_DIR/auxiliaries/."
+            "Directory where transcripts are written, mirroring the INPUT_DIR tree."
         ),
     )
 
@@ -1533,10 +1522,10 @@ def build_parser() -> argparse.ArgumentParser:
     # --- progress and control ---------------------------------------------- #
     ctrl = p.add_argument_group("Progress and control")
     ctrl.add_argument(
-        "--progress-interval", type=float, default=30.0, metavar="SECONDS",
+        "--progress-interval", type=float, default=60.0, metavar="SECONDS",
         help=(
             "How often (in seconds) to print a progress line showing files completed, "
-            "current file position, elapsed time, and estimated time remaining. (default: 30 s)"
+            "current file position, elapsed time, and estimated time remaining. (default: 60 s)"
         ),
     )
     ctrl.add_argument(
@@ -1583,9 +1572,8 @@ def build_parser() -> argparse.ArgumentParser:
     paths.add_argument(
         "--state-dir", type=Path, default=None, metavar="DIR", dest="state_dir",
         help=(
-            "Directory for all internal state: index/ (index.json, index.md, index.csv), "
-            "logs/, and auxiliaries/ (srt, vtt, json, tsv transcripts). "
-            "Defaults to INPUT_DIR/transcription_state/."
+            "Directory for all internal state: index/ (index.json, index.md, index.csv) "
+            "and logs/. Defaults to INPUT_DIR/transcription_state/."
         ),
     )
     paths.add_argument(
